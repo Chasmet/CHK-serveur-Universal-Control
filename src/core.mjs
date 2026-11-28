@@ -1,3 +1,4 @@
+import {sanitizeSchema,validateArguments} from "./dynamic-tools.mjs";
 import { permitted } from "./autonomy.mjs";
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { readFileSync } from "node:fs";
@@ -108,6 +109,18 @@ export class Store {
     const c = this.state.connectors[id] || this.state.clients[id];
     return { id, name: c.label || c.client_name, enabled: c.enabled !== false, app_ids: c.app_ids ?? null };
   }
+  async narrowConnector(id,appId) {
+    if(typeof id!=="string"||!id.startsWith("conn_")||typeof appId!=="string")throw Error("identified_connector_required");
+    await this.change(s=>{
+      const conn=s.connectors[id],client=conn&&s.clients[conn.client_id],app=s.apps[appId];
+      if(!conn||conn.enabled===false||!client||client.enabled===false||!app)throw Error("connector_app_not_allowed");
+      if((conn.app_ids!==null&&conn.app_ids!==undefined&&!conn.app_ids.includes(appId))||(client.app_ids!==null&&client.app_ids!==undefined&&!client.app_ids.includes(appId)))throw Error("connector_app_not_allowed");
+      conn.app_ids=[appId];conn.label=clean(app.name,80);
+      // Cancel only unexecuted jobs that are no longer authorized.
+      for(const j of Object.values(s.jobs))if(j.connector_id===id&&j.app_id!==appId&&["queued","pending_approval"].includes(j.state)){j.state="cancelled";j.updated_at=now();}
+    });
+    return {connector_id:id,app_ids:[appId],name:this.state.apps[appId].name,restricted:true};
+  }
   async registerApp(input) {
     const name = clean(input.name, 80);
     if (!name) throw Error("app_name_required");
@@ -116,7 +129,7 @@ export class Store {
       throw Error("invalid_capabilities");
     }
     const secret = "chkapp_" + randomBytes(32).toString("base64url");
-    const app = { id: uid(), name, capabilities: capabilities.map(c => ({ name: c.name, readOnly: c.readOnly, description: clean(c.description, 150), ...(c.automationSafe === true && !c.readOnly ? {automationSafe:true} : {}) })), secret_hash: hash(secret), registered_at: now(), last_seen: null };
+    const app = { id: uid(), name, capabilities: capabilities.map(c => ({ name: c.name, readOnly: c.readOnly, description: clean(c.description, 150), ...(c.inputSchema!==undefined?{inputSchema:sanitizeSchema(c.inputSchema)}:{}), ...(c.automationSafe === true && !c.readOnly ? {automationSafe:true} : {}) })), secret_hash: hash(secret), registered_at: now(), last_seen: null };
     await this.change(s => {
       s.apps[app.id] = app;
     });
@@ -137,7 +150,7 @@ export class Store {
     if (!name || !Array.isArray(capabilities) ||
         capabilities.some(c => !c || typeof c.name !== "string" || !/^[a-z][a-z0-9_]{0,63}$/.test(c.name) || typeof c.readOnly !== "boolean")) throw Error("invalid_registration");
     const secret = "chkapp_" + randomBytes(32).toString("base64url");
-    const app = { id: uid(), name, capabilities: capabilities.map(c => ({ name: c.name, readOnly: c.readOnly, description: clean(c.description, 150), ...(c.automationSafe === true && !c.readOnly ? {automationSafe:true} : {}) })), secret_hash: hash(secret), registered_at: now(), last_seen: null };
+    const app = { id: uid(), name, capabilities: capabilities.map(c => ({ name: c.name, readOnly: c.readOnly, description: clean(c.description, 150), ...(c.inputSchema!==undefined?{inputSchema:sanitizeSchema(c.inputSchema)}:{}), ...(c.automationSafe === true && !c.readOnly ? {automationSafe:true} : {}) })), secret_hash: hash(secret), registered_at: now(), last_seen: null };
     await this.change(s => {
       const invite = s.invites[hash(String(input.invite || ""))];
       if (!invite || invite.expires < now()) throw Error("invalid_invite");
@@ -152,6 +165,7 @@ export class Store {
         || new Set(source.map(c => c?.name)).size !== source.length
         || source.some(c => !c || typeof c.name !== "string" || !/^[a-z][a-z0-9_]{0,63}$/.test(c.name)
           || typeof c.readOnly !== "boolean")) throw Error("invalid_capabilities");
+    const normalized=source.map(c=>({...c,...(c.inputSchema!==undefined?{inputSchema:sanitizeSchema(c.inputSchema)}:{})}));
     let count;
     await this.change(state => {
       const app = state.apps[id];
@@ -159,7 +173,7 @@ export class Store {
       const existing = new Map(app.capabilities.map(c => [c.name, c]));
       for (const c of source) if (existing.has(c.name) && existing.get(c.name).readOnly !== c.readOnly)
         throw Error("invalid_capability_policy");
-      for (const c of source) existing.set(c.name, {name:c.name,readOnly:c.readOnly,description:clean(c.description,150), ...(existing.get(c.name)?.automationSafe === true ? {automationSafe:true} : {})});
+      for (const c of normalized) existing.set(c.name, {name:c.name,readOnly:c.readOnly,description:clean(c.description,150), ...(c.inputSchema?{inputSchema:c.inputSchema}:existing.get(c.name)?.inputSchema?{inputSchema:existing.get(c.name).inputSchema}:{}), ...(existing.get(c.name)?.automationSafe === true ? {automationSafe:true} : {})});
       app.capabilities=[...existing.values()];count=app.capabilities.length;
     });
     return {ok:true,id,capability_count:count};
@@ -225,6 +239,7 @@ export class Store {
     const app = this.state.apps[app_id];
     const capability = app?.capabilities.find(c => c.name === action);
     if (!capability && !(legacy && app_id === "chk-legacy" && action === "android_command")) throw Error("capability_not_registered");
+    validateArguments(args,capability?.inputSchema);
     const rid = clean(request_id, 100);
     let result;
     await this.change(s => {

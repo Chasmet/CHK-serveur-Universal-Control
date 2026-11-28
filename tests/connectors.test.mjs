@@ -264,3 +264,35 @@ test("Fond Vert dedicated connector only exposes its own registered tools",async
  assert.equal((await ctx.rpc(a.access_token,"task_submit",{app_id:other.id,action:"inspect"})).body.result.isError,true);
  assert.equal((await ctx.rpc(a.access_token,"browser_navigate",{url:"https://example.com"})).body.result.isError,true);
 });
+
+
+test("future Android capabilities appear live without restarting server, with schema and isolation",async t=>{
+ const ctx=await setup(t);
+ const app=await ctx.store.registerApp({name:"Future Studio",capabilities:[{name:"inspect",readOnly:true}]});
+ const other=await ctx.store.registerApp({name:"Other",capabilities:[{name:"inspect",readOnly:true}]});
+ const client=await oauth(ctx,"ChatGPT");
+ const bind=await ctx.rpc(client.access_token,"connector_bind_app",{app_id:app.id,confirm:true});
+ assert.deepEqual(bind.body.result.structuredContent.app_ids,[app.id]);
+ const list=async()=> (await ctx.rpc(client.access_token,"",{},"tools/list")).body.result.tools;
+ assert.ok((await list()).some(t=>t.name==="inspect"));
+ assert.ok(!(await list()).some(t=>t.name==="render_clip"));
+ const schema={type:"object",properties:{seconds:{type:"integer",minimum:1,maximum:60}},required:["seconds"],additionalProperties:false};
+ const sync=await ctx.req("/api/agent/"+app.id+"/capabilities",{token:app.secret,method:"PUT",body:{capabilities:[{name:"render_clip",readOnly:false,inputSchema:schema},{name:"server_status",readOnly:true}]}});
+ assert.equal(sync.status,200);
+ const after=await list();assert.ok(after.some(t=>t.name==="render_clip"&&t.inputSchema.required.includes("seconds")));assert.equal(after.filter(t=>t.name==="server_status").length,1);
+ const good=await ctx.rpc(client.access_token,"render_clip",{seconds:15,request_id:"one"});
+ assert.equal(good.body.result.structuredContent.state,"pending_approval");
+ assert.equal((await ctx.rpc(client.access_token,"render_clip",{seconds:100})).body.result.isError,true);
+ assert.equal((await ctx.rpc(client.access_token,"task_submit",{action:"render_clip",args:{seconds:"15"}})).body.result.isError,true);
+ assert.equal((await ctx.rpc(client.access_token,"connector_bind_app",{app_id:other.id,confirm:true})).body.result.isError,true);
+ const ro=createSecurity(ctx.config,ctx.store).token("owner","mcp:read",client.client_id,client.connector_id);
+ assert.equal((await ctx.rpc(ro,"render_clip",{seconds:15})).status,401);
+ assert.equal((await ctx.rpc(ro,"task_submit",{action:"render_clip",args:{seconds:15}})).status,401);
+ const denied=await ctx.req("/api/agent/"+app.id+"/capabilities",{token:app.secret,method:"PUT",body:{capabilities:[{name:"render_clip",readOnly:true}]}});
+ assert.notEqual(denied.status,200);
+ const invalid=await ctx.req("/api/agent/"+app.id+"/capabilities",{token:app.secret,method:"PUT",body:{capabilities:[{name:"bad",readOnly:true,inputSchema:{type:"object",properties:{x:{$ref:"https://example.org/schema"}}}}]}});
+ assert.notEqual(invalid.status,200);
+ assert.ok(!(await list()).some(t=>t.name==="bad"));
+ const restored=await new Store(ctx.config.file).init();
+ assert.equal(restored.state.apps[app.id].capabilities.find(c=>c.name==="render_clip").inputSchema.properties.seconds.maximum,60);
+});

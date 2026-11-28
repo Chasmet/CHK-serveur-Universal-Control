@@ -1,4 +1,4 @@
-import { fondVertApp, fondVertTools, fondVertWrite, fondVertShared } from "./fondvert-tools.mjs";
+import { customApp, dynamicTools, scopedShared } from "./dynamic-tools.mjs";
 import { createHash } from "node:crypto";
 import { permissionView, connectorPermission } from "./autonomy.mjs";
 import { browserRoutes, browserTools } from "./browser-tools.mjs";
@@ -18,6 +18,7 @@ const tools = [
   {name:"permissions_grant",description:"Active les autorisations persistantes de cette connexion pour CHK Browser, dans le périmètre déjà autorisé sur Android. actions omis/null = tous les outils CHK enregistrés. Ne peut pas activer le mode autonome Android à distance.",inputSchema:{type:"object",properties:{app_id:{type:"string"},actions:{type:["array","null"],items:{type:"string"}},resume_pending:{type:"boolean",description:"Libérer aussi les anciennes commandes en attente de cette connexion ; false par défaut."}}}},
   {name:"permissions_revoke",description:"Révoque les autorisations automatiques de cette connexion pour CHK Browser. Les tâches encore en attente repassent en validation.",inputSchema:{type:"object",properties:{app_id:{type:"string"}}}},
   {name:"activity_list",description:"Journal paginé des commandes de cette connexion avec états réels et type d’autorisation. Aucun contenu de page ni secret.",inputSchema:{type:"object",properties:pagination},readOnlyHint:true},
+  { name:"connector_bind_app",description:"Restreindre définitivement cette connexion OAuth à une application déjà autorisée. Ne peut jamais élargir les droits. Nécessite confirmation explicite du propriétaire.",inputSchema:{type:"object",required:["app_id","confirm"],properties:{app_id:{type:"string"},confirm:{type:"boolean"}},additionalProperties:false}},
   { name:"connector_identity",title:"Identité de cette connexion",description:"Identifiant d’autorisation unique de ce connecteur et applications autorisées. Les anciens jetons seront identifiés après leur prochain renouvellement OAuth.",inputSchema:{type:"object",properties:{}},readOnlyHint:true },
   { name: "godot_status", title: "Pirate Warrior 2 - état", description: "Vérifie la connexion à l’éditeur Godot réel sur le PC, sans prétendre qu’une tâche est terminée.", inputSchema: { type: "object", properties: {} }, readOnlyHint: true },
   { name: "godot_run", title: "Pirate Warrior 2 - commande", description: "Prépare une commande Godot, à approuver dans le panneau local avant son exécution réelle.", inputSchema: { type: "object", required: ["method"], properties: { method: { type: "string" }, params: { type: "object" }, request_id: { type: "string" } } } },
@@ -68,7 +69,7 @@ function exposedTools() {
   }));
 }
 export function createMCP(config, store, security, ai, legacyCall, approveTask, godot, crypto, markets, advancedMarket, monitor, lesfaits, subtitles) {
-  const writeTools = new Set([...fondVertWrite,...subtitleTools.filter(t=>!t.readOnlyHint).map(t=>t.name),...Object.keys(browserRoutes).filter(name=>browserRoutes[name].write),"permissions_grant","permissions_revoke","app_register", "app_invite", "task_submit", "task_cancel", "ai_chat", "godot_run", "godot_batch", "crypto_chart_control", "crypto_monitor_config", "crypto_action"]);
+  const writeTools = new Set(["connector_bind_app",...subtitleTools.filter(t=>!t.readOnlyHint).map(t=>t.name),...Object.keys(browserRoutes).filter(name=>browserRoutes[name].write),"permissions_grant","permissions_revoke","app_register", "app_invite", "task_submit", "task_cancel", "ai_chat", "godot_run", "godot_batch", "crypto_chart_control", "crypto_monitor_config", "crypto_action"]);
   return async function handle(rpc, req, res) {
     if (!rpc || rpc.jsonrpc !== "2.0" || typeof rpc.method !== "string" || Array.isArray(rpc)) {
       return security.json(res, 400, { jsonrpc: "2.0", id: rpc?.id ?? null, error: { code: -32600, message: "Invalid Request" } });
@@ -82,10 +83,10 @@ export function createMCP(config, store, security, ai, legacyCall, approveTask, 
     const lesfaitsNames = new Set(lesfaitsTools.map(t => t.name));
     const lesfaitsAllowed = Boolean(lesfaits?.allowedConnector(identity?.connector_id, identity?.name));
     const allowedApps = identity?.app_ids ?? null;
-    const musicApp = fondVertApp(store,allowedApps);
-    const musicTools = fondVertTools(musicApp);
-    const musicNames = new Set(musicTools.map(t=>t.name));
-    const generic = new Set([...Object.keys(browserRoutes),...lesfaitsNames,"permissions_list","permissions_grant","permissions_revoke","activity_list","connector_identity","apps_list","server_status","task_submit","task_get","task_cancel"]);
+    const scopedApp = customApp(store,allowedApps);
+    const entries = dynamicTools(scopedApp,new Set(exposedTools().map(t=>t.name)));
+    const dynamicByName = new Map(entries.map(e=>[e.tool.name,e]));
+    const generic = new Set([...Object.keys(browserRoutes),...lesfaitsNames,"connector_bind_app","permissions_list","permissions_grant","permissions_revoke","activity_list","connector_identity","apps_list","server_status","task_submit","task_get","task_cancel"]);
     const canUseApp = id => allowedApps === null || allowedApps.includes(id);
     const canReadJob = job => job && canUseApp(job.app_id)
       && (!identity?.connector_id || !job.connector_id || job.connector_id === identity.connector_id);
@@ -94,13 +95,15 @@ export function createMCP(config, store, security, ai, legacyCall, approveTask, 
       if (rpc.method === "initialize") {
         result = { protocolVersion: ["2026-07-28", "2025-11-25", "2025-06-18"].includes(rpc.params?.protocolVersion) ? rpc.params.protocolVersion : "2025-06-18", capabilities: { tools: { listChanged: false } }, serverInfo: { name: "CHK Universal Control", version: SERVER_VERSION } };
       } else if (rpc.method === "ping") result = {};
-      else if (rpc.method === "tools/list" && musicApp) result = {tools:[...exposedTools().filter(t=>fondVertShared.has(t.name)),...musicTools]};
+      else if (rpc.method === "tools/list" && scopedApp) result = {tools:[...exposedTools().filter(t=>scopedShared.has(t.name)),...entries.map(e=>e.tool)]};
       else if (rpc.method === "tools/list") result = { tools: exposedTools().filter(tool => (allowedApps === null || generic.has(tool.name)) && (!lesfaitsNames.has(tool.name) || lesfaitsAllowed) && (!subtitleNames.has(tool.name)||subtitlesAllowed)) };
       else if (rpc.method === "tools/call") {
         const name = rpc.params?.name;
         const a = rpc.params?.arguments || {};
-        if (musicApp && !fondVertShared.has(name) && !musicNames.has(name)) throw Error("connector_tool_not_allowed");
-        if (allowedApps !== null && !generic.has(name) && !musicNames.has(name)) throw Error("connector_tool_not_allowed");
+        if (scopedApp && !scopedShared.has(name) && !dynamicByName.has(name)) throw Error("connector_tool_not_allowed");
+        if (allowedApps !== null && !generic.has(name) && !dynamicByName.has(name)) throw Error("connector_tool_not_allowed");
+        const dynamic=dynamicByName.get(name);
+        if(dynamic&&!dynamic.readOnly&&!security.verify(security.bearer(req),"mcp:write"))return security.unauthorized(res,"mcp:write");
         if (subtitleNames.has(name) && !subtitlesAllowed) throw Error("subtitle_not_authorized");
         if (lesfaitsNames.has(name) && !lesfaitsAllowed) throw Error("lesfaits_not_authorized");
         const actor = identity?.connector_id ? "mcp:" + identity.connector_id : "mcp";
@@ -137,6 +140,11 @@ export function createMCP(config, store, security, ai, legacyCall, approveTask, 
           output=await store.submit({app_id:app.id,action:browserRoutes[name].action,args,request_id,...context});
         }
         else if (name === "connector_identity") output = identity;
+        else if(name==="connector_bind_app"){
+          if(a.confirm!==true)throw Error("explicit_confirmation_required");
+          if(!canUseApp(a.app_id))throw Error("connector_app_not_allowed");
+          output=await store.narrowConnector(identity?.connector_id,a.app_id);
+        }
         else if (name === "godot_status") output = await godot.status();
         else if (name === "godot_run" || name === "godot_batch") {
           if (name === "godot_run" && (typeof a.method !== "string" || a.method.length < 3 || a.method.length > 120)) throw Error("godot_invalid_method");
@@ -195,9 +203,9 @@ export function createMCP(config, store, security, ai, legacyCall, approveTask, 
         else if (name === "crypto_monitor_events") output = monitor.events(a);
         else if (name === "app_register") output = await store.registerApp(a);
         else if (name === "app_invite") output = await store.createInvite();
-        else if (musicNames.has(name)) {
+        else if (dynamic) {
           const {request_id,...args}=a;
-          output=await store.submit({app_id:musicApp.id,action:name,args,request_id,...context});
+          output=await store.submit({app_id:scopedApp.id,action:dynamic.action,args,request_id,...context});
         }
         else if (name === "task_submit") {
           const app_id = a.app_id || (allowedApps?.length === 1 ? allowedApps[0] : null);
