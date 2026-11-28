@@ -102,6 +102,48 @@ test("OAuth2.1 PKCE + issuer + audience for ChatGPT", async t => {
   assert.equal((await request("/oauth/register", { method: "POST", body: { redirect_uris: ["https://evil.test/steal"] } })).status, 400);
 });
 
+test("Grok DCR and PKCE coexist with ChatGPT; foreign redirects denied", async t => {
+  const { request, options } = await setup(t);
+  const register = async (name, uri) => {
+    const response = await request("/oauth/register", { method: "POST", body: {client_name:name, redirect_uris:[uri], token_endpoint_auth_method:"none", grant_types:["authorization_code","refresh_token"], response_types:["code"]} });
+    assert.equal(response.status, 201);
+    return response.json();
+  };
+  const chatUri = "https://chatgpt.com/connector_platform_oauth_redirect";
+  const grokUri = "https://grok.com/connectors-oauth-exchange-code/";
+  const chat = await register("ChatGPT", chatUri);
+  const grok = await register("Grok", grokUri);
+  assert.notEqual(chat.client_id, grok.client_id);
+  assert.deepEqual(grok.grant_types, ["authorization_code","refresh_token"]);
+  for (const [client, redirect_uri, label] of [[grok,grokUri,"Grok"],[chat,chatUri,"ChatGPT"]]) {
+    const code_verifier = randomBytes(40).toString("base64url");
+    const code_challenge = createHash("sha256").update(code_verifier).digest("base64url");
+    const resource = options.base + "/mcp";
+    const query = new URLSearchParams({response_type:"code",client_id:client.client_id,redirect_uri,code_challenge,code_challenge_method:"S256",resource,state:"test"});
+    const url = "/oauth/authorize?" + query;
+    const page = await request(url);
+    assert.equal(page.status,200);
+    assert.match(await page.text(),new RegExp("Autoriser " + label));
+    const denied = await request(url,{method:"POST",form:true,body:{password:"incorrect"},redirect:"manual"});
+    assert.equal(denied.status,403);
+    const approved = await request(url,{method:"POST",form:true,body:{password:options.adminPassword},redirect:"manual"});
+    assert.equal(approved.status,302);
+    const callback = new URL(approved.headers.get("location"));
+    assert.equal(callback.origin+callback.pathname,redirect_uri);
+    assert.equal(callback.searchParams.get("state"),"test");
+    const payload = {grant_type:"authorization_code",client_id:client.client_id,redirect_uri,resource,code_verifier,code:callback.searchParams.get("code")};
+    assert.equal((await request("/oauth/token",{method:"POST",form:true,body:{...payload,client_id:client.client_id===grok.client_id?chat.client_id:grok.client_id}})).status,400);
+    const exchange = await request("/oauth/token",{method:"POST",form:true,body:payload});
+    assert.equal(exchange.status,200);
+    const access = await exchange.json();
+    assert.equal((await request("/mcp",{method:"POST",bearer:access.access_token,body:{jsonrpc:"2.0",id:1,method:"tools/list"}})).status,200);
+    assert.equal((await request("/oauth/token",{method:"POST",form:true,body:{grant_type:"refresh_token",client_id:client.client_id,resource,refresh_token:access.refresh_token}})).status,200);
+  }
+  for(const uri of ["https://grok.com.evil.test/connectors-oauth-exchange-code/","https://grok.com/other","http://grok.com/connectors-oauth-exchange-code/","https://grok.com/connectors-oauth-exchange-code/?next=https://evil.test"]){
+    assert.equal((await request("/oauth/register",{method:"POST",body:{redirect_uris:[uri]}})).status,400);
+  }
+});
+
 test("OAuth login on Android is interactive and returns JSON redirect or a clear error", async t => {
   const { request, options } = await setup(t);
   const redirect_uri = "https://chatgpt.com/connector_platform_oauth_redirect";
