@@ -15,16 +15,18 @@ export function createSecurity(config, store) {
   const scope = "mcp:read mcp:write";
   const failures = new Map();
   const registrations = new Map();
-  const chatgptUris = [
+  const allowedOAuthUris = [
     "https://chatgpt.com/connector_platform_oauth_redirect",
     "fr.sync30.lesfaits://oauth/callback",
+    "https://grok.com/connectors-oauth-exchange-code/",
+    "https://grok.com/connectors-oauth-exchange-code",
     /^https:\/\/chatgpt\.com\/connector\/oauth\/[a-zA-Z0-9_-]{6,160}$/
   ];
   const allowedUri = uri => {
     try {
       const u = new URL(uri);
       if (u.username || u.password || u.hash) return false;
-      return chatgptUris.some(pattern => typeof pattern === "string" ? uri === pattern : pattern.test(uri))
+      return allowedOAuthUris.some(pattern => typeof pattern === "string" ? uri === pattern : pattern.test(uri))
         || (config.allowLocalOAuth && u.protocol === "http:" && ["127.0.0.1", "localhost"].includes(u.hostname) && !u.pathname.includes(".."));
     } catch { return false; }
   };
@@ -73,7 +75,7 @@ export function createSecurity(config, store) {
   const route = async (req, res, url, body) => {
     const path = url.pathname;
     if (path === "/.well-known/oauth-protected-resource" || path === "/.well-known/oauth-protected-resource/mcp") {
-      return json(res, 200, { resource, authorization_servers: [issuer], scopes_supported: scope.split(" ") });
+      return json(res, 200, { resource, authorization_servers: [issuer], bearer_methods_supported: ["header"], scopes_supported: scope.split(" ") });
     }
     if (path === "/.well-known/oauth-authorization-server") {
       return json(res, 200, {
@@ -101,7 +103,7 @@ export function createSecurity(config, store) {
       await store.change(s => {
         s.clients[id] = { redirect_uris: uris, client_name: clean(input.client_name, 80), enabled: true, app_ids: null, created_at: now() };
       });
-      return json(res, 201, { client_id: id, client_name: clean(input.client_name, 80), redirect_uris: uris, token_endpoint_auth_method: "none" });
+      return json(res, 201, { client_id: id, client_name: clean(input.client_name, 80), redirect_uris: uris, token_endpoint_auth_method: "none", grant_types: ["authorization_code", "refresh_token"], response_types: ["code"], client_id_issued_at: Math.floor(now() / 1000) });
     }
     if (path === "/oauth/authorize" && ["GET", "POST"].includes(req.method)) {
       let meta;
@@ -113,7 +115,8 @@ export function createSecurity(config, store) {
           "content-security-policy": "default-src 'none'; style-src 'unsafe-inline'; script-src 'self'; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
           "x-frame-options": "DENY"
         });
-        return res.end('<!doctype html><html lang="fr"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>CHK — Autoriser ChatGPT</title><style>body{font:16px sans-serif;max-width:480px;margin:7vh auto;padding:24px;background:#111827;color:#fff}input,button{font:inherit;padding:12px;width:100%;box-sizing:border-box;margin:10px 0}button{background:#2563eb;color:white;border:0;cursor:pointer}button:disabled{opacity:.5}#feedback{min-height:2em;color:#bfe5ff;white-space:pre-wrap}</style><h1>CHK Universal Control</h1><p>Autoriser cette application à accéder aux fonctions demandées ? Les accès peuvent être révoqués dans le serveur.</p><form id="chk-oauth-form" method="POST"><label>Mot de passe administrateur<input name="password" type="password" required autocomplete="current-password"></label><label style="display:block"><input style="width:auto" type="checkbox" name="automatic_operations" value="yes" checked> Autoriser les opérations courantes sur mes applications compatibles, sans approbation répétée. Les actions sensibles restent protégées.</label><button id="chk-oauth-button" type="submit">Autoriser ChatGPT</button><p id="feedback" role="status" aria-live="polite"></p></form><script src="/oauth-login.js" defer></script></html>');
+        const provider = meta.redirect === "https://grok.com/connectors-oauth-exchange-code/" || meta.redirect === "https://grok.com/connectors-oauth-exchange-code" ? "Grok" : "ChatGPT";
+        return res.end('<!doctype html><html lang="fr"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>CHK — Autoriser ' + provider + '</title><style>body{font:16px sans-serif;max-width:480px;margin:7vh auto;padding:24px;background:#111827;color:#fff}input,button{font:inherit;padding:12px;width:100%;box-sizing:border-box;margin:10px 0}button{background:#2563eb;color:white;border:0;cursor:pointer}button:disabled{opacity:.5}#feedback{min-height:2em;color:#bfe5ff;white-space:pre-wrap}</style><h1>CHK Universal Control</h1><p>Autoriser cette application à accéder aux fonctions demandées ? Les accès peuvent être révoqués dans le serveur.</p><form id="chk-oauth-form" method="POST"><label>Mot de passe administrateur<input name="password" type="password" required autocomplete="current-password"></label><label style="display:block"><input style="width:auto" type="checkbox" name="automatic_operations" value="yes" checked> Autoriser les opérations courantes sur mes applications compatibles, sans approbation répétée. Les actions sensibles restent protégées.</label><button id="chk-oauth-button" type="submit">Autoriser ' + provider + '</button><p id="feedback" role="status" aria-live="polite"></p></form><script src="/oauth-login.js" defer></script></html>');
       }
       const ip = req.socket.remoteAddress || "unknown";
       const attempts = failures.get(ip) || { count: 0, until: 0 };
