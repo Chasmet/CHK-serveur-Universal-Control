@@ -20,6 +20,9 @@ export function createSecurity(config, store) {
     "fr.sync30.lesfaits://oauth/callback",
     "https://grok.com/connectors-oauth-exchange-code/",
     "https://grok.com/connectors-oauth-exchange-code",
+    "https://claude.ai/api/mcp/auth_callback",
+    "https://claude.com/api/mcp/auth_callback",
+    "https://console.mistral.ai/build/connectors/debugger/oauth-callback",
     /^https:\/\/chatgpt\.com\/connector\/oauth\/[a-zA-Z0-9_-]{6,160}$/
   ];
   const allowedUri = uri => {
@@ -27,9 +30,59 @@ export function createSecurity(config, store) {
       const u = new URL(uri);
       if (u.username || u.password || u.hash) return false;
       return allowedOAuthUris.some(pattern => typeof pattern === "string" ? uri === pattern : pattern.test(uri))
+        || (Array.isArray(store.state.oauth_redirects) && store.state.oauth_redirects.includes(uri))
         || (config.allowLocalOAuth && u.protocol === "http:" && ["127.0.0.1", "localhost"].includes(u.hostname) && !u.pathname.includes(".."));
     } catch { return false; }
   };
+  // Only explicitly known HTTPS metadata documents can be fetched. No arbitrary URLs or redirects.
+  const publishedProvider = id => {
+    if (id === "https://chatgpt.com/oauth/client.json" || /^https:\/\/chatgpt\.com\/oauth\/[a-zA-Z0-9_-]{6,160}\/client\.json$/.test(id)) return "ChatGPT";
+    if (id === "https://claude.ai/oauth/mcp-oauth-client-metadata" || id === "https://claude.com/oauth/mcp-oauth-client-metadata") return "Claude";
+    if (id === "https://grok.com/oauth/mcp-client.json") return "Grok";
+    return null;
+  };
+  const providerForRedirect = uri => {
+    const host = new URL(uri).hostname;
+    if (host === "chatgpt.com") return "ChatGPT";
+    if (host === "grok.com") return "Grok";
+    if (host === "claude.ai" || host === "claude.com") return "Claude";
+    if (host === "console.mistral.ai") return "Mistral";
+    return "Client MCP";
+  };
+  const metadataCache = new Map();
+  async function publishedClient(id) {
+    const provider = publishedProvider(id);
+    if (!provider) throw Error("invalid_client");
+    const cached = metadataCache.get(id);
+    if (cached && cached.expires > now()) return cached.client;
+    const response = await (config.oauthMetadataFetch || fetch)(id, {
+      redirect: "error", signal: AbortSignal.timeout(5000),
+      headers: { accept: "application/json" }
+    });
+    if (!response.ok || !/^application\/(?:[\w.+-]*\+)?json(?:;|$)/i.test(response.headers.get("content-type") || "")) throw Error("invalid_client_metadata");
+    const reader = response.body.getReader();
+    const chunks = []; let size = 0;
+    try {
+      while (true) {
+        const {value,done} = await reader.read();
+        if (done) break;
+        size += value.length;
+        if (size > 32768) throw Error("metadata_too_large");
+        chunks.push(Buffer.from(value));
+      }
+    } finally { await reader.cancel().catch(()=>{}); }
+    const doc = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+    const methods = doc.token_endpoint_auth_methods_supported || [doc.token_endpoint_auth_method || "none"];
+    if (doc.client_id !== id || !Array.isArray(methods) || !methods.includes("none") ||
+        !Array.isArray(doc.redirect_uris) || doc.redirect_uris.length > 20 ||
+        !doc.redirect_uris.every(uri => typeof uri === "string")) throw Error("invalid_client_metadata");
+    const uris = doc.redirect_uris.filter(uri => allowedUri(uri) && providerForRedirect(uri) === provider);
+    if (!uris.length) throw Error("invalid_client_metadata");
+    const client = {redirect_uris:uris, client_name:provider, enabled:true, app_ids:null, published:true, created_at:now()};
+    for (const [key,value] of metadataCache) if(value.expires <= now()) metadataCache.delete(key);
+    if (metadataCache.size < 256) metadataCache.set(id,{client,expires:now()+300000});
+    return client;
+  }
   const token = (sub = "owner", requestedScope = scope, clientId = null, connectorId = null) => {
     const payload = { sub, aud: resource, iss: issuer, iat: Math.floor(now() / 1000), exp: Math.floor(now() / 1000) + 3600, scope: requestedScope };
     if (clientId) payload.client_id = clientId;
@@ -61,16 +114,18 @@ export function createSecurity(config, store) {
   function unauthorized(res, needed = "mcp:read") {
     json(res, 401, { error: "unauthorized" }, { "www-authenticate": 'Bearer resource_metadata="' + issuer + '/.well-known/oauth-protected-resource", scope="' + needed + '"' });
   }
-  function validateQuery(query) {
+  async function validateQuery(query) {
     const clientId = query.get("client_id");
     const redirect = query.get("redirect_uri");
     const codeChallenge = query.get("code_challenge");
-    const client = store.state.clients[clientId];
+    const existing = store.state.clients[clientId];
+    if (existing?.enabled === false) throw Error("invalid_oauth_request");
+    const client = publishedProvider(clientId || "") ? await publishedClient(clientId) : existing;
     if (query.get("response_type") !== "code" || !client || client.enabled === false || !client.redirect_uris.includes(redirect) ||
         !allowedUri(redirect) || query.get("code_challenge_method") !== "S256" ||
         !/^[A-Za-z0-9_-]{43,128}$/.test(codeChallenge || "") || query.get("resource") !== resource ||
         (query.get("scope") && query.get("scope").split(" ").some(s => !scope.split(" ").includes(s)))) throw Error("invalid_oauth_request");
-    return { clientId, redirect, challenge: codeChallenge, requestedScope: query.get("scope") || scope };
+    return { clientId, redirect, challenge: codeChallenge, requestedScope: query.get("scope") || scope, ...(client.published ? {publishedClient:client} : {}) };
   }
   const route = async (req, res, url, body) => {
     const path = url.pathname;
@@ -83,6 +138,7 @@ export function createSecurity(config, store) {
         registration_endpoint: issuer + "/oauth/register", response_types_supported: ["code"],
         grant_types_supported: ["authorization_code", "refresh_token"], token_endpoint_auth_methods_supported: ["none"],
         code_challenge_methods_supported: ["S256"], scopes_supported: scope.split(" "),
+        client_id_metadata_document_supported: true,
         authorization_response_iss_parameter_supported: true
       });
     }
@@ -107,7 +163,7 @@ export function createSecurity(config, store) {
     }
     if (path === "/oauth/authorize" && ["GET", "POST"].includes(req.method)) {
       let meta;
-      try { meta = validateQuery(url.searchParams); }
+      try { meta = await validateQuery(url.searchParams); }
       catch { return json(res, 400, { error: "invalid_oauth_request" }); }
       if (req.method === "GET") {
         res.writeHead(200, {
@@ -115,7 +171,7 @@ export function createSecurity(config, store) {
           "content-security-policy": "default-src 'none'; style-src 'unsafe-inline'; script-src 'self'; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
           "x-frame-options": "DENY"
         });
-        const provider = meta.redirect === "https://grok.com/connectors-oauth-exchange-code/" || meta.redirect === "https://grok.com/connectors-oauth-exchange-code" ? "Grok" : "ChatGPT";
+        const provider = providerForRedirect(meta.redirect);
         return res.end('<!doctype html><html lang="fr"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>CHK — Autoriser ' + provider + '</title><style>body{font:16px sans-serif;max-width:480px;margin:7vh auto;padding:24px;background:#111827;color:#fff}input,button{font:inherit;padding:12px;width:100%;box-sizing:border-box;margin:10px 0}button{background:#2563eb;color:white;border:0;cursor:pointer}button:disabled{opacity:.5}#feedback{min-height:2em;color:#bfe5ff;white-space:pre-wrap}</style><h1>CHK Universal Control</h1><p>Autoriser cette application à accéder aux fonctions demandées ? Les accès peuvent être révoqués dans le serveur.</p><form id="chk-oauth-form" method="POST"><label>Mot de passe administrateur<input name="password" type="password" required autocomplete="current-password"></label><label style="display:block"><input style="width:auto" type="checkbox" name="automatic_operations" value="yes" checked> Autoriser les opérations courantes sur mes applications compatibles, sans approbation répétée. Les actions sensibles restent protégées.</label><button id="chk-oauth-button" type="submit">Autoriser ' + provider + '</button><p id="feedback" role="status" aria-live="polite"></p></form><script src="/oauth-login.js" defer></script></html>');
       }
       const ip = req.socket.remoteAddress || "unknown";
@@ -130,7 +186,13 @@ export function createSecurity(config, store) {
       failures.delete(ip);
       const authCode = "chkc_" + uid();
       await store.change(s => {
-        s.codes[hash(authCode)] = { ...meta, automatic_operations: body.automatic_operations === "yes" && meta.requestedScope.split(" ").includes("mcp:write"), expires: now() + 5 * 60000 };
+        if (meta.publishedClient) {
+          const current = s.clients[meta.clientId];
+          if (current?.enabled === false) throw Error("invalid_client");
+          s.clients[meta.clientId] = {...meta.publishedClient,...current,redirect_uris:meta.publishedClient.redirect_uris};
+        }
+        const {publishedClient: _metadata, ...authMeta} = meta;
+        s.codes[hash(authCode)] = { ...authMeta, automatic_operations: body.automatic_operations === "yes" && meta.requestedScope.split(" ").includes("mcp:write"), expires: now() + 5 * 60000 };
       });
       const redirectUrl = new URL(meta.redirect);
       redirectUrl.searchParams.set("code", authCode);
@@ -146,6 +208,7 @@ export function createSecurity(config, store) {
       return res.end();
     }
     if (path === "/oauth/token" && req.method === "POST") {
+      if (body.client_assertion || body.client_assertion_type || body.client_secret) return json(res,400,{error:"invalid_client"});
       if (body.grant_type === "authorization_code") {
         const saved = store.state.codes[hash(body.code || "")];
         if (!saved || saved.expires < now() || saved.clientId !== body.client_id || !store.state.clients[saved.clientId]
