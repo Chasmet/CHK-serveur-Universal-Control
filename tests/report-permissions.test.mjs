@@ -42,3 +42,20 @@ test('new reversible report capabilities require consent, while permanent deleti
  await ownerReportPermission(store,'a','c',{enabled:false});
  for(const action of actions)assert.equal(permitted(s,a,action,'c'),false);
 });
+
+test('Fond Vert permissions require explicit owner grant and remain app-scoped',async()=>{
+ const store=setup(),s=store.state;
+ const a=s.apps.f={id:'f',name:'Fond Vert Studio',capabilities:['lyrics_update','lyrics_batch','analysis_start','lyrics_delete','shell_exec'].map(name=>({name,readOnly:false}))};
+ s.connectors.c.automatic_operations=true;
+ s.jobs.f={app_id:'f',connector_id:'c',action:'lyrics_update',state:'pending_approval'};
+ assert.equal(permitted(s,a,'lyrics_update','c'),false);
+ await ownerReportPermission(store,'f','c',{enabled:true,resume_pending:true});
+ for(const action of ['lyrics_update','lyrics_batch','analysis_start'])assert.equal(permitted(s,a,action,'c'),true);
+ for(const action of ['lyrics_delete','shell_exec'])assert.equal(permitted(s,a,action,'c'),false);
+ assert.equal(permitted(s,a,'lyrics_update','d'),false);
+ assert.equal(s.jobs.f.state,'queued');
+ assert.equal(ownerReportPermissionView(store).apps.find(a=>a.id==='f').connectors[0].grant.enabled,true);
+ await ownerReportPermission(store,'f','c',{enabled:false});
+ assert.equal(permitted(s,a,'lyrics_update','c'),false);
+ assert.equal(s.jobs.f.state,'pending_approval');
+});
