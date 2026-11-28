@@ -7,12 +7,12 @@ import { createHash, randomBytes } from "node:crypto";
 import { buildServer } from "../src/server.mjs";
 import { Store } from "../src/core.mjs";
 
-async function setup(t) {
+async function setup(t, extra = {}) {
   const dir = await mkdtemp(join(tmpdir(), "chk-universal-test-"));
   const file = join(dir, "db.json");
   const options = { host: "127.0.0.1", port: 0, base: "http://localhost:8787",
     adminPassword: "strong-test-password-123456", jwtSecret: "a".repeat(64),
-    file, ollamaUrl: "", legacyUrl: "" };
+    file, ollamaUrl: "", legacyUrl: "", ...extra };
   const { server } = await buildServer(options);
   await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
   const url = "http://127.0.0.1:" + server.address().port;
@@ -239,4 +239,52 @@ test("Local 3 upgrades paired tools, returns actual screenshots, and acknowledge
   assert.equal((await request(route+'/result',{method:'POST',bearer:app.secret,body:result})).status,400);
   const write=(await rpc('task_submit',{app_id:app.id,action:'files_transfer_write',args:{base64:'a'.repeat(65000)}})).structuredContent;
   assert.equal(write.state,'pending_approval');
+});
+
+test("Multi-assistant CIMD, DCR and owner-managed redirect coexist without bypassing consent", async t => {
+  const docs = {
+    "https://claude.ai/oauth/mcp-oauth-client-metadata": {client_id:"https://claude.ai/oauth/mcp-oauth-client-metadata",redirect_uris:["https://claude.ai/api/mcp/auth_callback"],token_endpoint_auth_method:"none"},
+    "https://grok.com/oauth/mcp-client.json": {client_id:"https://grok.com/oauth/mcp-client.json",redirect_uris:["https://grok.com/connectors-oauth-exchange-code/"],token_endpoint_auth_method:"none"},
+    "https://chatgpt.com/oauth/client.json": {client_id:"https://chatgpt.com/oauth/client.json",redirect_uris:["https://chatgpt.com/connector_platform_oauth_redirect"],token_endpoint_auth_method:"private_key_jwt",token_endpoint_auth_methods_supported:["none","private_key_jwt"]}
+  };
+  const seen=[];
+  const {request,access_token,options}=await setup(t,{oauthMetadataFetch:async (id,opts)=>{
+    seen.push(id);assert.equal(opts.redirect,"error");
+    return new Response(JSON.stringify(docs[id] || {}),{status:docs[id]?200:404,headers:{"content-type":"application/json"}});
+  }});
+  assert.equal((await (await request("/.well-known/oauth-authorization-server")).json()).client_id_metadata_document_supported,true);
+  const resource=options.base+"/mcp";
+  async function connect(client_id, redirect_uri) {
+    const code_verifier=randomBytes(40).toString("base64url");
+    const code_challenge=createHash("sha256").update(code_verifier).digest("base64url");
+    const q=new URLSearchParams({response_type:"code",client_id,redirect_uri,resource,code_challenge,code_challenge_method:"S256",state:"test"});
+    const page=await request("/oauth/authorize?"+q);
+    assert.equal(page.status,200);
+    const approved=await request("/oauth/authorize?"+q,{method:"POST",form:true,body:{password:options.adminPassword},redirect:"manual"});
+    assert.equal(approved.status,302);
+    const callback=new URL(approved.headers.get("location"));
+    assert.equal(callback.origin+callback.pathname,redirect_uri);
+    assert.equal(callback.searchParams.get("state"),"test");
+    const response=await request("/oauth/token",{method:"POST",form:true,body:{grant_type:"authorization_code",client_id,redirect_uri,resource,code_verifier,code:callback.searchParams.get("code")}});
+    assert.equal(response.status,200);
+    const tokens=await response.json();
+    assert.equal((await request("/mcp",{method:"POST",bearer:tokens.access_token,body:{jsonrpc:"2.0",id:1,method:"tools/list"}})).status,200);
+    return tokens;
+  }
+  const claude=await connect(Object.keys(docs)[0],docs[Object.keys(docs)[0]].redirect_uris[0]);
+  await connect(Object.keys(docs)[1],docs[Object.keys(docs)[1]].redirect_uris[0]);
+  await connect(Object.keys(docs)[2],docs[Object.keys(docs)[2]].redirect_uris[0]);
+  assert.equal(seen.length,3);
+  assert.equal((await request("/oauth/authorize?client_id="+encodeURIComponent("https://127.0.0.1/private"))).status,400);
+  assert.equal(seen.length,3);
+  const uri="http://127.0.0.1:7777/oauth/callback";
+  const register=redirect_uri=>request("/oauth/register",{method:"POST",body:{client_name:"Native MCP client",redirect_uris:[redirect_uri]}});
+  assert.equal((await register(uri)).status,400);
+  assert.equal((await request("/api/oauth-redirects",{method:"PUT",bearer:claude.access_token,body:{uri,enabled:true}})).status,403);
+  assert.equal((await request("/api/oauth-redirects",{method:"PUT",bearer:access_token,body:{uri,enabled:true}})).status,200);
+  assert.equal((await request("/api/oauth-redirects",{method:"PUT",bearer:access_token,body:{uri:"http://evil.test/callback",enabled:true}})).status,400);
+  const reg=await register(uri);assert.equal(reg.status,201);
+  await connect((await reg.json()).client_id,uri);
+  assert.equal((await request("/api/oauth-redirects",{method:"PUT",bearer:access_token,body:{uri,enabled:false}})).status,200);
+  assert.equal((await register(uri)).status,400);
 });
