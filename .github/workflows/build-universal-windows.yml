@@ -20,7 +20,20 @@ concurrency:
 permissions:
   contents: read
 jobs:
+  bootstrap-version:
+    runs-on: ubuntu-latest
+    outputs:
+      build: ${{ steps.version.outputs.build }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: version
+        shell: bash
+        run: |
+          version=$(node -p "require('./package.json').version")
+          if [ "$version" = "1.1.0" ]; then echo "build=true" >> "$GITHUB_OUTPUT"; else echo "build=false" >> "$GITHUB_OUTPUT"; fi
   build-windows:
+    needs: bootstrap-version
+    if: needs.bootstrap-version.outputs.build == 'true'
     runs-on: windows-latest
     timeout-minutes: 45
     steps:
@@ -139,7 +152,7 @@ jobs:
           (cd release && sha256sum CHK-SERVEUR-PC-UNIVERSEL-v1.1.0.exe chk-runtime-v1.1.0.zip) > release/SHA256SUMS.txt
           TAG="chk-serveur-pc-v1.1.0"
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" release/CHK-SERVEUR-PC-UNIVERSEL-v1.1.0.exe release/chk-runtime-v1.1.0.zip release/SHA256SUMS.txt --clobber
+            echo "Existing bootstrap release is immutable; use a new version for changes."
           else
             gh release create "$TAG" release/CHK-SERVEUR-PC-UNIVERSEL-v1.1.0.exe release/chk-runtime-v1.1.0.zip release/SHA256SUMS.txt --target "$GITHUB_SHA" --title "CHK SERVEUR PC UNIVERSEL 1.1.0" --notes-file release-notes-1.1.0.md
           fi

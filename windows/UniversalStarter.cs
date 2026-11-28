@@ -85,7 +85,7 @@ namespace CHKUniversalControl
         string nodeBaseUrl = "";
         bool busy = false;
         volatile bool exiting = false;
-        bool ready = false;
+        volatile bool ready = false;
         DateTime nextCheck = DateTime.UtcNow.AddMinutes(2), nextRecovery=DateTime.MinValue;
         readonly Label updateInfo = new Label();
         readonly CheckBox autoUpdate = new CheckBox();
@@ -708,6 +708,17 @@ namespace CHKUniversalControl
             });
         }
         static string Sha256(string path){using(var h=SHA256.Create())using(var input=File.OpenRead(path))return BitConverter.ToString(h.ComputeHash(input)).Replace("-","").ToLowerInvariant();}
+        static void ExtractRuntimeArchive(string zipPath,string stage){
+                using(var zip=ZipFile.OpenRead(zipPath)){
+                    long expanded=0;int count=0;
+                    foreach(var entry in zip.Entries){
+                        if(String.IsNullOrEmpty(entry.Name))continue;
+                        string path=entry.FullName.Replace('\\','/');
+                        if(!Regex.IsMatch(path,@"^(src/[A-Za-z0-9_.-]+\.(mjs|json|py)|public/[A-Za-z0-9_.-]+\.(js|html)|package\.json)$")||++count>500||(expanded+=entry.Length)>50000000)throw new Exception("Archive moteur invalide");
+                        string dest=Path.Combine(stage,path.Replace('/',Path.DirectorySeparatorChar));Directory.CreateDirectory(Path.GetDirectoryName(dest));entry.ExtractToFile(dest,false);
+                    }
+                }
+        }
         void CheckRuntimeUpdate(){
             if(exiting||!LocalCompatible()||!IsProcessRunning(node)){UpdateLabel("Moteur non contrôlé par ce lanceur : mise à jour reportée.");return;}
             UpdateLabel("Recherche d'une version du moteur…");
@@ -733,22 +744,18 @@ namespace CHKUniversalControl
                 using(var c=GitHubClient())c.DownloadFile(expectedUrl,zipPath);
                 if(new FileInfo(zipPath).Length!=size||Sha256(zipPath)!=digest.Substring(7))throw new Exception("Empreinte SHA-256 incorrecte");
                 if(Directory.Exists(stage))Directory.Delete(stage,true);Directory.CreateDirectory(stage);
-                using(var zip=ZipFile.OpenRead(zipPath)){
-                    long expanded=0;int count=0;
-                    foreach(var entry in zip.Entries){
-                        if(String.IsNullOrEmpty(entry.Name))continue;
-                        string path=entry.FullName.Replace('\\','/');
-                        if(!Regex.IsMatch(path,@"^(src/[A-Za-z0-9_.-]+\.(mjs|json|py)|public/[A-Za-z0-9_.-]+\.(js|html)|package\.json)$")||++count>500||(expanded+=entry.Length)>50000000)throw new Exception("Archive moteur invalide");
-                        string dest=Path.Combine(stage,path.Replace('/',Path.DirectorySeparatorChar));Directory.CreateDirectory(Path.GetDirectoryName(dest));entry.ExtractToFile(dest,false);
-                    }
-                }
+                ExtractRuntimeArchive(zipPath,stage);
                 var manifest=ReadJson(File.ReadAllText(Path.Combine(stage,"package.json")));
                 if(Convert.ToString(manifest["version"])!=version||!File.Exists(Path.Combine(stage,"src","server.mjs"))||!File.Exists(Path.Combine(stage,"public","chat.html")))throw new Exception("Module incomplet ou version incorrecte");
                 using(var p=Process.Start(new ProcessStartInfo(NodeFile,"--check \""+Path.Combine(stage,"src","server.mjs")+"\""){UseShellExecute=false,CreateNoWindow=true})){
                     if(!p.WaitForExit(15000)){p.Kill();throw new Exception("Validation syntaxique expirée");}if(p.ExitCode!=0)throw new Exception("Moteur invalide");
                 }
                 if(exiting||!IsIdle()){nextCheck=DateTime.UtcNow.AddMinutes(5);return;}
-                if(Directory.Exists(target))throw new Exception("Dossier version déjà présent ; aucune écrasement.");
+                if(Directory.Exists(target)){
+                    // Only remove an inactive target of a strictly newer release, left by a prior interrupted staging operation.
+                    if(new System.Version(version)<=new System.Version(ActiveVersion))throw new Exception("Version active protégée.");
+                    Directory.Delete(target,true);
+                }
                 Directory.Move(stage,target);
                 string previous=ActiveVersion;
                 StopOwnedNode();
@@ -810,6 +817,26 @@ namespace CHKUniversalControl
                IsOwnRuntimeBinary(Root,Path.Combine(Root,"runtime-v1.0.4","other.exe"),"node.exe") ||
                IsOwnRuntimeBinary(Root,Path.Combine(Root+"-other","runtime-v1.0.4","node.exe"),"node.exe"))
                 throw new Exception("Runtime ownership test failed");
+            // Test the actual updater's restricted extraction, including traversal and forbidden binaries.
+            string scratch=Path.Combine(Path.GetTempPath(),"chk-updater-test-"+Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(scratch);
+            try{
+                string good=Path.Combine(scratch,"good.zip"),bad=Path.Combine(scratch,"bad.zip"),binary=Path.Combine(scratch,"binary.zip");
+                using(var zip=ZipFile.Open(good,ZipArchiveMode.Create)){
+                    using(var o=new StreamWriter(zip.CreateEntry("src/server.mjs").Open()))o.Write("console.log('ok')");
+                    using(var o=new StreamWriter(zip.CreateEntry("package.json").Open()))o.Write("{}");
+                }
+                string dest=Path.Combine(scratch,"good");Directory.CreateDirectory(dest);ExtractRuntimeArchive(good,dest);
+                if(!File.Exists(Path.Combine(dest,"src","server.mjs")))throw new Exception("Updater valid archive test failed");
+                foreach(string file in new[]{bad,binary}){
+                    using(var zip=ZipFile.Open(file,ZipArchiveMode.Create)){
+                        using(var o=new StreamWriter(zip.CreateEntry(file==bad?"../escape.mjs":"node.exe").Open()))o.Write("forbidden");
+                    }
+                    bool denied=false;
+                    try{ExtractRuntimeArchive(file,dest);}catch{denied=true;}
+                    if(!denied||File.Exists(Path.Combine(scratch,"escape.mjs")))throw new Exception("Updater archive security test failed");
+                }
+            }finally{Directory.Delete(scratch,true);}
             ListenerPid(8787); // Validate the Windows TCP PID API on the real executable.
             // Regression for the user's screenshot: Process.HasExited throws when
             // Process.Start was denied and no native process is associated.

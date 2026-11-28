@@ -1,0 +1,53 @@
+name: CHK — publication automatique du moteur évolutif
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['src/**','public/**','package.json','.github/workflows/runtime-release.yml','tests/**']
+concurrency:
+  group: chk-runtime-release
+  cancel-in-progress: true
+permissions:
+  contents: read
+jobs:
+  publish-runtime:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - id: version
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          v=$(node -p "require('./package.json').version")
+          [[ "$v" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          node --input-type=module -e 'import {SERVER_VERSION} from "./src/version.mjs";import fs from "node:fs";if(SERVER_VERSION!==JSON.parse(fs.readFileSync("package.json")).version)process.exit(1)'
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+          if [ "$v" = "1.1.0" ] || [ "$(printf '%s\n' '1.1.0' "$v" | sort -V | tail -n1)" != "$v" ]; then echo "publish=false" >> "$GITHUB_OUTPUT"; exit 0; fi
+          if gh release view "chk-serveur-pc-v$v" >/dev/null 2>&1; then echo "publish=false" >> "$GITHUB_OUTPUT"; else echo "publish=true" >> "$GITHUB_OUTPUT"; fi
+      - name: Tests du moteur et des connecteurs
+        if: steps.version.outputs.publish == 'true'
+        run: npm run check && npm test
+      - name: Paquet de moteur versionné sans exécutables Windows
+        if: steps.version.outputs.publish == 'true'
+        env:
+          V: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          zip -q "dist/chk-runtime-v$V.zip" package.json src/*.mjs src/*.json src/*.py public/*.html public/*.js
+          (cd dist && sha256sum "chk-runtime-v$V.zip" > SHA256SUMS.txt)
+      - name: Publier une release immuable
+        if: steps.version.outputs.publish == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          V: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          gh release create "chk-serveur-pc-v$V" "dist/chk-runtime-v$V.zip" dist/SHA256SUMS.txt --target "$GITHUB_SHA" --title "CHK Universal moteur $V" --generate-notes --latest
