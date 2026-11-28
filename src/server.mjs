@@ -185,6 +185,26 @@ export async function buildServer(opts = {}) {
         const { items, ...meta } = store.page(Object.values(store.state.jobs).reverse().map(j => ({ id:j.id, name:j.action, app_id:j.app_id, connector_id:j.connector_id, state:j.state, authorization:j.authorization, created_at:j.created_at, updated_at:j.updated_at })), pageOptions());
         return json(res, 200, { activity:items, ...meta });
       }
+      // Owner-only exact callback registrations for additional MCP clients; no wildcard or anonymous access.
+      if (url.pathname === "/api/oauth-redirects" && req.method === "GET")
+        return json(res, 200, { redirects: store.state.oauth_redirects || [] });
+      if (url.pathname === "/api/oauth-redirects" && req.method === "PUT") {
+        const uri = body.uri;
+        let parsed;
+        try { parsed = new URL(uri); } catch { throw Error("invalid_oauth_redirect"); }
+        const loopback = parsed.protocol === "http:" && ["localhost","127.0.0.1","[::1]"].includes(parsed.hostname) && Boolean(parsed.port);
+        if (typeof uri !== "string" || uri.length > 1024 || parsed.href !== uri ||
+            (parsed.protocol !== "https:" && !loopback) || parsed.username || parsed.password ||
+            parsed.hash || parsed.search || parsed.pathname === "/" || typeof body.enabled !== "boolean")
+          throw Error("invalid_oauth_redirect");
+        await store.change(state => {
+          const values = new Set(state.oauth_redirects || []);
+          if (body.enabled) { if (values.size >= 100 && !values.has(uri)) throw Error("invalid_oauth_redirect_limit"); values.add(uri); }
+          else values.delete(uri);
+          state.oauth_redirects = [...values];
+        });
+        return json(res, 200, { redirects: store.state.oauth_redirects });
+      }
       if (req.method === "GET" && url.pathname === "/api/connectors") return json(res, 200, store.connectorsPage(pageOptions()));
       const connectorMatch = /^\/api\/connectors\/((?:chk|conn)_[a-f0-9]{36})$/.exec(url.pathname);
       if (connectorMatch && req.method === "PUT") return json(res, 200, await store.configureConnector(connectorMatch[1], body));

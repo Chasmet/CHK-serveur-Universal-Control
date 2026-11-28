@@ -93,6 +93,20 @@ async function loadConnectors(offset=0){
     connectorOffset=offset;connectorNext=data.next_offset;$("connectorrows").replaceChildren();
     $("connectorpage").textContent=data.total?`${offset+1}–${offset+data.connectors.length} / ${data.total}`:'Aucun connecteur';
     $("connectorprev").disabled=offset===0;$("connectornext").disabled=connectorNext===null;
+    const extras=node('details');extras.className='line';
+    extras.append(node('summary','Compatibilité OAuth — autres assistants IA'));
+    extras.append(node('p','Ajoutez uniquement une URI de retour OAuth exacte, fournie par un assistant MCP de confiance. Une connexion exige toujours votre accord. Retirer une URI bloque les nouvelles autorisations ; désactivez aussi le connecteur existant si nécessaire.'));
+    const uris=await request('/api/oauth-redirects');
+    for(const uri of uris.redirects){
+      const row=node('div');row.append(node('p',uri));
+      const remove=node('button','Retirer cette URI');remove.type='button';
+      remove.onclick=async()=>{try{if(!window.confirm('Retirer cette URI OAuth ?'))return;await request('/api/oauth-redirects',{uri,enabled:false},'PUT');await loadConnectors(connectorOffset);}catch(e){notice(e.message);}};
+      row.append(remove);extras.append(row);
+    }
+    const field=node('input');field.type='url';field.placeholder='https://assistant.example/oauth/callback';field.setAttribute('aria-label','URI de redirection OAuth exacte');
+    const add=node('button','Autoriser cette URI');add.type='button';
+    add.onclick=async()=>{try{const uri=field.value.trim();if(!window.confirm('Faire confiance à cette URI de retour OAuth : '+uri+' ?'))return;await request('/api/oauth-redirects',{uri,enabled:true},'PUT');await loadConnectors(connectorOffset);}catch(e){notice(e.message);}};
+    extras.append(field,add);$("connectorrows").append(extras);
     for(const c of data.connectors){
       const card=node('details');card.className='line';
       card.append(node('summary',`${c.name||'ChatGPT'} · ${c.enabled?'activé':'désactivé'} · ${c.id.slice(-8)}`));
