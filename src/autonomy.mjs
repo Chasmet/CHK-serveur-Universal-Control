@@ -6,6 +6,12 @@ export const LESFAITS_NAME = 'LES FAITS — SYNC 30';
 const REPORT_ACTIONS = new Set(['lesfaits_create','lesfaits_attach','lesfaits_detach','lesfaits_modifier','lesfaits_merge','lesfaits_archive','lesfaits_restore']);
 const REPORT_NEW_ACTIONS = new Set(['lesfaits_modifier','lesfaits_merge','lesfaits_archive','lesfaits_restore']);
 const reportApp = app => app?.name === LESFAITS_NAME;
+const fondVertApp = app => app?.name === 'Fond Vert Studio' && !app.system;
+const FOND_VERT_ACTIONS = new Set(['lyrics_add','lyrics_update','lyrics_batch','lyrics_restore','prompter_seek','prompter_play','analysis_start','analysis_cancel']);
+const scopedApp = app => reportApp(app) || fondVertApp(app);
+const scopedActions = app => fondVertApp(app)
+  ? app.capabilities.filter(c => c.readOnly === false && FOND_VERT_ACTIONS.has(c.name)).map(c => c.name)
+  : allowedReportActions(app);
 const allowedReportActions = app => app.capabilities.filter(c => c.readOnly === false && REPORT_ACTIONS.has(c.name)).map(c => c.name);
 
 // General automation is limited to ordinary declared capabilities. Never grant
@@ -30,6 +36,10 @@ export function permitted(state, app, action, connector) {
   if (app.name === BROWSER_NAME) {
     if (app.autonomy?.enabled !== true) return false;
     return !grant || grant.enabled !== false && (grant.actions === null || grant.actions.includes(action));
+  }
+  if (fondVertApp(app)) {
+    return Boolean(connector && grant?.enabled === true && grant.source === 'owner_dashboard' &&
+      scopedActions(app).includes(action) && grant.actions?.includes(action));
   }
   if (!connector || !ordinaryAction(app,action) || grant?.enabled === false) return false;
   if (reportApp(app) && grant?.enabled === true && grant.source === 'owner_dashboard' && grant.actions?.includes(action)) return true;
@@ -95,10 +105,10 @@ export async function ownerReportPermission(store, id, connector, input) {
   const app = store.state.apps[id];
   const connection = store.state.connectors[connector];
   const client = store.state.clients[connection?.client_id];
-  if (!reportApp(app) || !connection || typeof input.enabled !== 'boolean') throw Error('invalid_report_permission');
+  if (!scopedApp(app) || !connection || typeof input.enabled !== 'boolean') throw Error('invalid_report_permission');
   if (input.enabled && (connection.enabled === false || !client || client.enabled === false ||
     [connection.app_ids, client.app_ids].some(ids => ids != null && !ids.includes(id)))) throw Error('invalid_report_connector_scope');
-  const actions = allowedReportActions(app);
+  const actions = scopedActions(app);
   if (!actions.length) throw Error('invalid_report_capabilities');
   let grant;
   await store.change(s => {
@@ -111,9 +121,9 @@ export async function ownerReportPermission(store, id, connector, input) {
   return {app_id:id,connector_id:connector,...grant};
 }
 export function ownerReportPermissionView(store) {
-  const apps = Object.values(store.state.apps).filter(reportApp).filter(a=>allowedReportActions(a).length);
+  const apps = Object.values(store.state.apps).filter(scopedApp).filter(a=>scopedActions(a).length);
   const connectors = Object.entries(store.state.connectors).map(([id,c])=>({id,name:c.label||c.client_name||'ChatGPT',enabled:c.enabled!==false,client_id:c.client_id,app_ids:c.app_ids??null}));
-  return {apps:apps.map(a=>({id:a.id,name:a.name,registered_at:a.registered_at,last_seen:a.last_seen,actions:allowedReportActions(a),connectors:connectors.filter(c=>{
+  return {apps:apps.map(a=>({id:a.id,name:a.name,registered_at:a.registered_at,last_seen:a.last_seen,actions:scopedActions(a),connectors:connectors.filter(c=>{
     const client=store.state.clients[c.client_id];
     return c.enabled && client && client.enabled!==false && [c.app_ids,client.app_ids].every(ids=>ids==null||ids.includes(a.id)) || store.state.permissions?.[key(c.id)]?.[a.id]?.source==='owner_dashboard';
   }).map(c=>({id:c.id,name:c.name,grant:store.state.permissions?.[key(c.id)]?.[a.id]||null}))}))};
