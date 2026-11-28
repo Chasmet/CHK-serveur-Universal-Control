@@ -41,6 +41,8 @@ namespace CHKUniversalControl
                         "CHK SERVEUR PC", MessageBoxButtons.OK, MessageBoxIcon.Information);
                     return;
                 }
+                // GitHub requires modern TLS; retain standard Windows certificate validation.
+                ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12;
                 Application.EnableVisualStyles();
                 Application.SetCompatibleTextRenderingDefault(false);
                 Application.Run(new MainPanel());
@@ -50,7 +52,7 @@ namespace CHKUniversalControl
 
     sealed class MainPanel : Form
     {
-        const string Version = "1.1.1";
+        const string Version = "1.1.2";
         static readonly string Root = Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "CHKUniversalControl");
         static string ActiveVersion = Version;
@@ -98,34 +100,36 @@ namespace CHKUniversalControl
             BackColor = Color.FromArgb(13, 23, 40);
             ForeColor = Color.White;
             Font = new Font("Segoe UI", 10F);
-            ClientSize = new Size(670, 825);
-            MinimumSize = new Size(685, 865);
+            AutoScaleMode = AutoScaleMode.Dpi;
+            var work = Screen.FromPoint(System.Windows.Forms.Cursor.Position).WorkingArea;
+            ClientSize = new Size(Math.Min(730, Math.Max(400, work.Width - 50)), Math.Min(650, Math.Max(280, work.Height - 80)));
+            MinimumSize = new Size(420, 300);
             StartPosition = FormStartPosition.CenterScreen;
 
-            var heading = new Label { Text = "CHK SERVEUR PC UNIVERSEL", Left = 22, Top = 20,
-                Width = 630, Height = 38, Font = new Font("Segoe UI", 20F, FontStyle.Bold),
+            var heading = new Label { Text = "CHK SERVEUR PC UNIVERSEL", Left = 22, Top = 12,
+                Width = 630, Height = 38, Font = new Font("Segoe UI", 18F, FontStyle.Bold),
                 ForeColor = Color.FromArgb(100, 210, 250) };
             Controls.Add(heading);
             var detail = new Label { Text = "Serveur universel sur ton PC. Connecteurs et applications indépendants.\nSans Render ni Supabase.",
-                Left = 24, Top = 65, Width = 610, Height = 42, ForeColor = Color.LightGray };
+                Left = 24, Top = 50, Width = 610, Height = 42, ForeColor = Color.LightGray };
             Controls.Add(detail);
 
-            status.Left = 25; status.Top = 114; status.Width = 610; status.Height = 60;
+            status.Left = 25; status.Top = 93; status.Width = 610; status.Height = 45;
             status.Text = "Préparation du serveur...";
             Controls.Add(status);
-            domain.Left = 25; domain.Top = 174; domain.Width = 610; domain.Height = 43;
+            domain.Left = 25; domain.Top = 140; domain.Width = 610; domain.Height = 43;
             domain.Text = "HTTPS public : en attente d'autorisation de la nouvelle identité Tailscale";
             domain.ForeColor = Color.FromArgb(160, 210, 250);
             Controls.Add(domain);
 
             var startButton = new Button { Text = "INSTALLER / DÉMARRER" };
-            SetupButton(startButton, 229, delegate { StartAsync(); });
+            SetupButton(startButton, 232, delegate { StartAsync(); });
             startButton.Width = 300;
             var checkUpdate = new Button { Text = "VÉRIFIER LES MISES À JOUR" };
-            SetupButton(checkUpdate, 229, delegate { QueueMaintenance(true); });
+            SetupButton(checkUpdate, 185, delegate { QueueMaintenance(true); });
             checkUpdate.Left = 335; checkUpdate.Width = 310;
             authorize.Text = "OUVRIR L'AUTORISATION TAILSCALE";
-            SetupButton(authorize, 280, delegate {
+            SetupButton(authorize, 232, delegate {
                 string url; lock (sync) { url = authUrl; }
                 if (!String.IsNullOrEmpty(url)) {
                     try { Clipboard.SetText(url); } catch { }
@@ -141,8 +145,9 @@ namespace CHKUniversalControl
             });
             // No permanently disabled primary action: tell the user explicitly
             // when Tailscale is still preparing its real authorization URL.
+            authorize.Left = 335; authorize.Width = 310;
             authorize.Enabled = true;
-            authLinkField.Left = 25; authLinkField.Top = 328;
+            authLinkField.Left = 25; authLinkField.Top = 280;
             authLinkField.Width = 620; authLinkField.Height = 30;
             authLinkField.ReadOnly = true;
             authLinkField.ShortcutsEnabled = true;
@@ -158,15 +163,17 @@ namespace CHKUniversalControl
             };
             Controls.Add(authLinkField);
 
-            MakeButton("OUVRIR MON TABLEAU DE BORD LOCAL", 373, delegate { OpenBrowser(ChatURL); });
+            var dashboardButton = MakeButton("TABLEAU DE BORD", 185, delegate { OpenBrowser(ChatURL); });
+            dashboardButton.Width = 300;
             copy.Text = "COPIER MON LIEN MCP CHATGPT";
-            SetupButton(copy, 424, delegate {
+            SetupButton(copy, 318, delegate {
                 string url; lock (sync) { url = publicUrl; }
                 if (String.IsNullOrEmpty(url)) MessageBox.Show("Valide d'abord le nouveau serveur dans Tailscale.", "CHK Universal");
                 else Clipboard.SetText(url + "/mcp");
             });
+            copy.Width = 300;
             copy.Enabled = false;
-            MakeButton("COPIER MON MOT DE PASSE ADMINISTRATEUR", 475, delegate {
+            var passwordButton = MakeButton("COPIER MOT DE PASSE ADMIN", 318, delegate {
                 try {
                     var cfg = Config();
                     Clipboard.SetText(Convert.ToString(cfg["admin_password"]));
@@ -174,7 +181,8 @@ namespace CHKUniversalControl
                 } catch (Exception e) { ShowError(e); }
             });
 
-            MakeButton("VOIR LES ERREURS ET LE DIAGNOSTIC", 528, delegate {
+            passwordButton.Left = 335; passwordButton.Width = 310;
+            var diagButton = MakeButton("VOIR LES ERREURS ET LE DIAGNOSTIC", 366, delegate {
                 try {
                     if (!File.Exists(LogFile)) {
                         diagnostics.Text = "Aucune erreur enregistrée.";
@@ -187,17 +195,27 @@ namespace CHKUniversalControl
                     diagnostics.ScrollToCaret();
                 } catch (Exception e) { ShowError(e); }
             });
-            diagnostics.Left = 22; diagnostics.Top = 582; diagnostics.Width = 625;
-            diagnostics.Height = 144; diagnostics.Multiline = true;
+            diagButton.Width = 300;
+            diagnostics.Left = 22; diagnostics.Top = 456; diagnostics.Width = 625;
+            diagnostics.Height = 140; diagnostics.Multiline = true;
             diagnostics.ReadOnly = true; diagnostics.ScrollBars = ScrollBars.Vertical;
             diagnostics.BackColor = Color.FromArgb(18, 35, 54);
             diagnostics.ForeColor = Color.LightGray;
             diagnostics.Text = "Les erreurs et les étapes de démarrage s'affichent ici.";
             Controls.Add(diagnostics);
-            autoUpdate.Text="Mises à jour automatiques du moteur";autoUpdate.Left=25;autoUpdate.Top=735;autoUpdate.Width=365;autoUpdate.Checked=!File.Exists(AutoOff);
+            autoUpdate.Text="Mises à jour automatiques du moteur";autoUpdate.Left=335;autoUpdate.Top=370;autoUpdate.Width=310;autoUpdate.Height=34;autoUpdate.Checked=!File.Exists(AutoOff);
             autoUpdate.CheckedChanged+=delegate {try{if(autoUpdate.Checked){if(File.Exists(AutoOff))File.Delete(AutoOff);nextCheck=DateTime.UtcNow;}else File.WriteAllText(AutoOff,"disabled");}catch(Exception e){ShowError(e);}};Controls.Add(autoUpdate);
             
-            updateInfo.Left=25;updateInfo.Top=772;updateInfo.Width=620;updateInfo.Height=40;updateInfo.Text="Moteur dynamique · GitHub Releases";Controls.Add(updateInfo);
+            updateInfo.Left=25;updateInfo.Top=413;updateInfo.Width=620;updateInfo.Height=40;updateInfo.Text="Moteur dynamique · GitHub Releases";Controls.Add(updateInfo);
+
+            // Keep every command reachable even on a small or high-DPI display.
+            var scrollHost = new Panel { Dock = DockStyle.Fill, AutoScroll = true, BackColor = BackColor };
+            var contentPanel = new Panel { Size = new Size(670, 612), BackColor = BackColor };
+            while (Controls.Count > 0) { var control = Controls[0]; Controls.Remove(control); contentPanel.Controls.Add(control); }
+            scrollHost.Controls.Add(contentPanel); Controls.Add(scrollHost);
+            scrollHost.AutoScrollMinSize = contentPanel.Size;
+            EventHandler centerContent = delegate { contentPanel.Left = Math.Max(0, (scrollHost.ClientSize.Width - contentPanel.Width) / 2) + scrollHost.AutoScrollPosition.X; };
+            scrollHost.Resize += centerContent; centerContent(this, EventArgs.Empty);
 
             tray.Icon = SystemIcons.Application;
             tray.Text = "CHK SERVEUR PC - MCP universel";
@@ -242,15 +260,18 @@ namespace CHKUniversalControl
         void SetupButton(Button button, int top, EventHandler action) {
             button.Left = 25; button.Top = top;
             button.Width = 620; button.Height = 42;
-            button.BackColor = Color.FromArgb(43, 159, 220);
+            button.BackColor = Color.FromArgb(29, 91, 163);
             button.ForeColor = Color.White;
             button.FlatStyle = FlatStyle.Flat;
+            button.FlatAppearance.BorderColor = Color.FromArgb(67, 126, 189);
+            button.Font = new Font("Segoe UI", 9F, FontStyle.Bold);
             button.Click += action;
             Controls.Add(button);
         }
-        void MakeButton(string label, int top, EventHandler action) {
+        Button MakeButton(string label, int top, EventHandler action) {
             var b = new Button { Text = label };
             SetupButton(b, top, action);
+            return b;
         }
         void ShowWindow() {
             if (InvokeRequired) { BeginInvoke((Action)ShowWindow); return; }
@@ -703,13 +724,13 @@ namespace CHKUniversalControl
             bool check=manual||(!File.Exists(AutoOff)&&DateTime.UtcNow>=nextCheck);
             if(!recover&&!check)return;
             lock(sync){if(busy){if(manual)UpdateLabel("Une opération du serveur est déjà en cours.");return;}busy=true;}
-            nextCheck=DateTime.UtcNow.AddHours(6);nextRecovery=DateTime.UtcNow.AddMinutes(1);
+            nextCheck=DateTime.UtcNow.AddMinutes(30);nextRecovery=DateTime.UtcNow.AddMinutes(1);
             ThreadPool.QueueUserWorkItem(delegate{
                 try{lock(EngineLock){
                     if(exiting)return;
                     if(recover){UpdateLabel("Redémarrage du moteur CHK");StartNodeCore(false);}
                     if(check)CheckRuntimeUpdate();
-                }}catch(Exception e){UpdateLabel("Maintenance : "+e.Message);}
+                }}catch(Exception e){nextCheck=DateTime.UtcNow.AddMinutes(5);UpdateLabel("Maintenance : "+e.Message);}
                 finally{lock(sync){busy=false;}}
             });
         }
@@ -817,7 +838,7 @@ namespace CHKUniversalControl
                         throw new Exception("Missing required files in packaged Windows executable");
                 }
             }
-            if(Version!="1.1.1")throw new Exception("Incorrect Windows launcher version");
+            if(Version!="1.1.2")throw new Exception("Incorrect Windows launcher version");
             if(!IsOwnRuntimeBinary(Root,Path.Combine(Root,"runtime-v1.0.4","node.exe"),"node.exe") ||
                IsOwnRuntimeBinary(Root,Path.Combine(Root,"other","node.exe"),"node.exe") ||
                IsOwnRuntimeBinary(Root,Path.Combine(Root,"runtime-v1.0.4","other.exe"),"node.exe") ||
