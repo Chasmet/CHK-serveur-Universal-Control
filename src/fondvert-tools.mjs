@@ -5,6 +5,9 @@ const edit={index,start_ms:ms,end_ms:ms,text,revision};
 const definitions=[
  ["prompter_status",true,"État du morceau et du prompteur",{},[]],
  ["mcp_diagnostics",true,"État du service MCP Android",{},[]],
+ ["analysis_status",true,"Progression réelle de la transcription locale",{},[]],
+ ["analysis_start",false,"Lancer une transcription locale avec contrôle de révision",{revision,engine:{type:"string",enum:["whisper","qwen"]},isolate:{type:"boolean"},replace:{type:"boolean"}},["revision"]],
+ ["analysis_cancel",false,"Annuler la transcription locale sans perdre les paroles précédentes",{},[]],
  ["lyrics_list",true,"Lire les paroles et leurs horaires",page,[]],
  ["lyrics_search",true,"Rechercher un mot ou une phrase",{...page,query:{type:"string"}},["query"]],
  ["lyrics_audit",true,"Détecter trous, chevauchements et horaires invalides",{},[]],
