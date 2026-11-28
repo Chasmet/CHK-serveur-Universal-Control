@@ -101,7 +101,7 @@ namespace CHKUniversalControl
             ForeColor = Color.White;
             Font = new Font("Segoe UI", 10F);
             AutoScaleMode = AutoScaleMode.Dpi;
-            var work = Screen.FromPoint(Cursor.Position).WorkingArea;
+            var work = Screen.FromPoint(System.Windows.Forms.Cursor.Position).WorkingArea;
             ClientSize = new Size(Math.Min(730, Math.Max(400, work.Width - 50)), Math.Min(650, Math.Max(280, work.Height - 80)));
             MinimumSize = new Size(420, 300);
             StartPosition = FormStartPosition.CenterScreen;
@@ -724,7 +724,7 @@ namespace CHKUniversalControl
             bool check=manual||(!File.Exists(AutoOff)&&DateTime.UtcNow>=nextCheck);
             if(!recover&&!check)return;
             lock(sync){if(busy){if(manual)UpdateLabel("Une opération du serveur est déjà en cours.");return;}busy=true;}
-            nextCheck=DateTime.UtcNow.AddHours(6);nextRecovery=DateTime.UtcNow.AddMinutes(1);
+            nextCheck=DateTime.UtcNow.AddMinutes(30);nextRecovery=DateTime.UtcNow.AddMinutes(1);
             ThreadPool.QueueUserWorkItem(delegate{
                 try{lock(EngineLock){
                     if(exiting)return;
