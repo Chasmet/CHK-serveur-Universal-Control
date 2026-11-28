@@ -50,7 +50,7 @@ namespace CHKUniversalControl
 
     sealed class MainPanel : Form
     {
-        const string Version = "1.1.0";
+        const string Version = "1.1.1";
         static readonly string Root = Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "CHKUniversalControl");
         static string ActiveVersion = Version;
@@ -118,7 +118,12 @@ namespace CHKUniversalControl
             domain.ForeColor = Color.FromArgb(160, 210, 250);
             Controls.Add(domain);
 
-            MakeButton("INSTALLER / DÉMARRER LE SERVEUR", 229, delegate { StartAsync(); });
+            var startButton = new Button { Text = "INSTALLER / DÉMARRER" };
+            SetupButton(startButton, 229, delegate { StartAsync(); });
+            startButton.Width = 300;
+            var checkUpdate = new Button { Text = "VÉRIFIER LES MISES À JOUR" };
+            SetupButton(checkUpdate, 229, delegate { QueueMaintenance(true); });
+            checkUpdate.Left = 335; checkUpdate.Width = 310;
             authorize.Text = "OUVRIR L'AUTORISATION TAILSCALE";
             SetupButton(authorize, 280, delegate {
                 string url; lock (sync) { url = authUrl; }
@@ -191,7 +196,7 @@ namespace CHKUniversalControl
             Controls.Add(diagnostics);
             autoUpdate.Text="Mises à jour automatiques du moteur";autoUpdate.Left=25;autoUpdate.Top=735;autoUpdate.Width=365;autoUpdate.Checked=!File.Exists(AutoOff);
             autoUpdate.CheckedChanged+=delegate {try{if(autoUpdate.Checked){if(File.Exists(AutoOff))File.Delete(AutoOff);nextCheck=DateTime.UtcNow;}else File.WriteAllText(AutoOff,"disabled");}catch(Exception e){ShowError(e);}};Controls.Add(autoUpdate);
-            var checkUpdate=new Button{Text="Vérifier maintenant",Left=420,Top=730,Width=225,Height=32};checkUpdate.Click+=delegate{QueueMaintenance(true);};Controls.Add(checkUpdate);
+            
             updateInfo.Left=25;updateInfo.Top=772;updateInfo.Width=620;updateInfo.Height=40;updateInfo.Text="Moteur dynamique · GitHub Releases";Controls.Add(updateInfo);
 
             tray.Icon = SystemIcons.Application;
@@ -200,6 +205,7 @@ namespace CHKUniversalControl
             var menu = new ContextMenuStrip();
             menu.Items.Add("Ouvrir le tableau de bord", null, delegate { OpenBrowser(ChatURL); });
             menu.Items.Add("Ouvrir la fenêtre", null, delegate { ShowWindow(); });
+            menu.Items.Add("Vérifier les mises à jour", null, delegate { ShowWindow(); QueueMaintenance(true); });
             menu.Items.Add("Quitter et arrêter mon serveur universel", null, delegate {
                 exiting = true; tray.Visible = false;
                 StopChildren();
@@ -666,7 +672,7 @@ namespace CHKUniversalControl
         }
         void UpdateLabel(string s){
             Log("UPDATE "+s);
-            if(!IsDisposed&&IsHandleCreated)BeginInvoke((Action)delegate{updateInfo.Text=s;});
+            if(!IsDisposed&&IsHandleCreated)BeginInvoke((Action)delegate{updateInfo.Text=s;status.Text=s;});
         }
         void StopOwnedNode(){
             if(IsProcessRunning(node)){node.Kill();if(!node.WaitForExit(10000))throw new Exception("Moteur CHK encore actif");}
@@ -692,11 +698,11 @@ namespace CHKUniversalControl
             }catch{return false;}
         }
         void QueueMaintenance(bool manual){
-            if(!ready||exiting)return;
+            if(!ready||exiting){if(manual)UpdateLabel("Démarre le serveur avant de rechercher une mise à jour.");return;}
             bool recover=!IsProcessRunning(node)&&!LocalHealthy()&&DateTime.UtcNow>=nextRecovery;
             bool check=manual||(!File.Exists(AutoOff)&&DateTime.UtcNow>=nextCheck);
             if(!recover&&!check)return;
-            lock(sync){if(busy)return;busy=true;}
+            lock(sync){if(busy){if(manual)UpdateLabel("Une opération du serveur est déjà en cours.");return;}busy=true;}
             nextCheck=DateTime.UtcNow.AddHours(6);nextRecovery=DateTime.UtcNow.AddMinutes(1);
             ThreadPool.QueueUserWorkItem(delegate{
                 try{lock(EngineLock){
@@ -811,7 +817,7 @@ namespace CHKUniversalControl
                         throw new Exception("Missing required files in packaged Windows executable");
                 }
             }
-            if(Version!="1.1.0")throw new Exception("Incorrect Windows launcher version");
+            if(Version!="1.1.1")throw new Exception("Incorrect Windows launcher version");
             if(!IsOwnRuntimeBinary(Root,Path.Combine(Root,"runtime-v1.0.4","node.exe"),"node.exe") ||
                IsOwnRuntimeBinary(Root,Path.Combine(Root,"other","node.exe"),"node.exe") ||
                IsOwnRuntimeBinary(Root,Path.Combine(Root,"runtime-v1.0.4","other.exe"),"node.exe") ||
