@@ -247,3 +247,20 @@ test('Local 3 upload and durable workflow tools route to real registered Android
  assert.equal(recovered.state,'failed');assert.equal(recovered.result.retry_command,false);
  const polled=await restored.poll(app.id);assert.notEqual(polled.id,first.id);
 });
+
+
+test("Fond Vert dedicated connector only exposes its own registered tools",async t=>{
+ const ctx=await setup(t);
+ const app=await ctx.store.registerApp({name:"Fond Vert Studio",capabilities:[{name:"lyrics_list",readOnly:true},{name:"lyrics_add",readOnly:false}]});
+ const other=await ctx.store.registerApp({name:"Other",capabilities:[{name:"inspect",readOnly:true}]});
+ const a=await oauth(ctx,"ChatGPT");
+ await ctx.req("/api/connectors/"+a.connector_id,{token:ctx.owner,method:"PUT",body:{name:"Fond Vert Studio",app_ids:[app.id]}});
+ const tools=(await ctx.rpc(a.access_token,"",{},"tools/list")).body.result.tools.map(t=>t.name);
+ assert.ok(tools.includes("lyrics_list"));assert.ok(tools.includes("lyrics_add"));assert.ok(!tools.includes("lyrics_batch"));assert.ok(!tools.includes("browser_navigate"));assert.ok(!tools.includes("crypto_portfolio"));assert.ok(!tools.includes("lesfaits_list"));
+ const read=(await ctx.rpc(a.access_token,"lyrics_list",{limit:5})).body.result.structuredContent;
+ assert.equal(read.app_id,app.id);assert.equal(read.action,"lyrics_list");assert.equal(read.state,"queued");
+ const write=(await ctx.rpc(a.access_token,"lyrics_add",{start_ms:0,end_ms:1000,text:"test",revision:"test"})).body.result.structuredContent;
+ assert.equal(write.state,"pending_approval");
+ assert.equal((await ctx.rpc(a.access_token,"task_submit",{app_id:other.id,action:"inspect"})).body.result.isError,true);
+ assert.equal((await ctx.rpc(a.access_token,"browser_navigate",{url:"https://example.com"})).body.result.isError,true);
+});

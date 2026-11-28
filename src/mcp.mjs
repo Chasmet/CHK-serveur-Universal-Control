@@ -1,3 +1,4 @@
+import { fondVertApp, fondVertTools, fondVertWrite, fondVertShared } from "./fondvert-tools.mjs";
 import { createHash } from "node:crypto";
 import { permissionView, connectorPermission } from "./autonomy.mjs";
 import { browserRoutes, browserTools } from "./browser-tools.mjs";
@@ -67,7 +68,7 @@ function exposedTools() {
   }));
 }
 export function createMCP(config, store, security, ai, legacyCall, approveTask, godot, crypto, markets, advancedMarket, monitor, lesfaits, subtitles) {
-  const writeTools = new Set([...subtitleTools.filter(t=>!t.readOnlyHint).map(t=>t.name),...Object.keys(browserRoutes).filter(name=>browserRoutes[name].write),"permissions_grant","permissions_revoke","app_register", "app_invite", "task_submit", "task_cancel", "ai_chat", "godot_run", "godot_batch", "crypto_chart_control", "crypto_monitor_config", "crypto_action"]);
+  const writeTools = new Set([...fondVertWrite,...subtitleTools.filter(t=>!t.readOnlyHint).map(t=>t.name),...Object.keys(browserRoutes).filter(name=>browserRoutes[name].write),"permissions_grant","permissions_revoke","app_register", "app_invite", "task_submit", "task_cancel", "ai_chat", "godot_run", "godot_batch", "crypto_chart_control", "crypto_monitor_config", "crypto_action"]);
   return async function handle(rpc, req, res) {
     if (!rpc || rpc.jsonrpc !== "2.0" || typeof rpc.method !== "string" || Array.isArray(rpc)) {
       return security.json(res, 400, { jsonrpc: "2.0", id: rpc?.id ?? null, error: { code: -32600, message: "Invalid Request" } });
@@ -81,6 +82,9 @@ export function createMCP(config, store, security, ai, legacyCall, approveTask, 
     const lesfaitsNames = new Set(lesfaitsTools.map(t => t.name));
     const lesfaitsAllowed = Boolean(lesfaits?.allowedConnector(identity?.connector_id, identity?.name));
     const allowedApps = identity?.app_ids ?? null;
+    const musicApp = fondVertApp(store,allowedApps);
+    const musicTools = fondVertTools(musicApp);
+    const musicNames = new Set(musicTools.map(t=>t.name));
     const generic = new Set([...Object.keys(browserRoutes),...lesfaitsNames,"permissions_list","permissions_grant","permissions_revoke","activity_list","connector_identity","apps_list","server_status","task_submit","task_get","task_cancel"]);
     const canUseApp = id => allowedApps === null || allowedApps.includes(id);
     const canReadJob = job => job && canUseApp(job.app_id)
@@ -90,11 +94,13 @@ export function createMCP(config, store, security, ai, legacyCall, approveTask, 
       if (rpc.method === "initialize") {
         result = { protocolVersion: ["2026-07-28", "2025-11-25", "2025-06-18"].includes(rpc.params?.protocolVersion) ? rpc.params.protocolVersion : "2025-06-18", capabilities: { tools: { listChanged: false } }, serverInfo: { name: "CHK Universal Control", version: SERVER_VERSION } };
       } else if (rpc.method === "ping") result = {};
+      else if (rpc.method === "tools/list" && musicApp) result = {tools:[...exposedTools().filter(t=>fondVertShared.has(t.name)),...musicTools]};
       else if (rpc.method === "tools/list") result = { tools: exposedTools().filter(tool => (allowedApps === null || generic.has(tool.name)) && (!lesfaitsNames.has(tool.name) || lesfaitsAllowed) && (!subtitleNames.has(tool.name)||subtitlesAllowed)) };
       else if (rpc.method === "tools/call") {
         const name = rpc.params?.name;
         const a = rpc.params?.arguments || {};
-        if (allowedApps !== null && !generic.has(name)) throw Error("connector_tool_not_allowed");
+        if (musicApp && !fondVertShared.has(name) && !musicNames.has(name)) throw Error("connector_tool_not_allowed");
+        if (allowedApps !== null && !generic.has(name) && !musicNames.has(name)) throw Error("connector_tool_not_allowed");
         if (subtitleNames.has(name) && !subtitlesAllowed) throw Error("subtitle_not_authorized");
         if (lesfaitsNames.has(name) && !lesfaitsAllowed) throw Error("lesfaits_not_authorized");
         const actor = identity?.connector_id ? "mcp:" + identity.connector_id : "mcp";
@@ -189,6 +195,10 @@ export function createMCP(config, store, security, ai, legacyCall, approveTask, 
         else if (name === "crypto_monitor_events") output = monitor.events(a);
         else if (name === "app_register") output = await store.registerApp(a);
         else if (name === "app_invite") output = await store.createInvite();
+        else if (musicNames.has(name)) {
+          const {request_id,...args}=a;
+          output=await store.submit({app_id:musicApp.id,action:name,args,request_id,...context});
+        }
         else if (name === "task_submit") {
           const app_id = a.app_id || (allowedApps?.length === 1 ? allowedApps[0] : null);
           if (!app_id) throw Error("app_id_required_choose_from_apps_list");
