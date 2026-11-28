@@ -169,6 +169,11 @@ export async function buildServer(opts = {}) {
         return json(res, 403, { error: "owner_dashboard_required" });
       const pageOptions = () => ({ offset: Number(url.searchParams.get("offset") || 0),
         limit: Number(url.searchParams.get("limit") || 25), query: url.searchParams.get("query") || "" });
+      if (req.method === "GET" && url.pathname === "/api/maintenance") {
+        const apps=store.listApps(false), jobs=Object.values(store.state.jobs), counts={};
+        for(const j of jobs)counts[j.state]=(counts[j.state]||0)+1;
+        return json(res,200,{version:SERVER_VERSION,uptime_seconds:Math.round(process.uptime()),apps:apps.length,online:apps.filter(a=>a.online===true).length,connectors:Object.keys(store.state.connectors).length,tools:apps.reduce((n,a)=>n+a.capabilities.length,0),jobs:counts,active_jobs:(counts.queued||0)+(counts.leased||0),memory_mb:Math.round(process.memoryUsage().rss/1048576)});
+      }
       if (req.method === "GET" && url.pathname === "/api/apps") return json(res, 200, store.appsPage(pageOptions(), null, Boolean(config.legacyUrl)));
       if (req.method === "GET" && url.pathname === "/api/permissions") return json(res, 200, permissionView(store, null));
       if (req.method === "GET" && url.pathname === "/api/report-permissions") return json(res, 200, ownerReportPermissionView(store));

@@ -296,3 +296,11 @@ test("future Android capabilities appear live without restarting server, with sc
  const restored=await new Store(ctx.config.file).init();
  assert.equal(restored.state.apps[app.id].capabilities.find(c=>c.name==="render_clip").inputSchema.properties.seconds.maximum,60);
 });
+
+test("maintenance metrics are private and reflect active tasks",async t=>{
+ const ctx=await setup(t);const app=await ctx.store.registerApp({name:"Test",capabilities:[{name:"read",readOnly:true}]});
+ await ctx.store.submit({app_id:app.id,action:"read"});
+ const data=await (await ctx.req("/api/maintenance",{token:ctx.owner})).json();assert.equal(data.active_jobs,1);assert.equal(data.jobs.queued,1);assert.ok(data.tools>=1);
+ const a=await oauth(ctx,"ChatGPT");assert.equal((await ctx.req("/api/maintenance",{token:a.access_token})).status,403);
+ assert.equal((await ctx.req("/api/maintenance")).status,401);
+});

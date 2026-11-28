@@ -50,15 +50,22 @@ namespace CHKUniversalControl
 
     sealed class MainPanel : Form
     {
-        const string Version = "1.0.15";
+        const string Version = "1.1.0";
         static readonly string Root = Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "CHKUniversalControl");
-        static readonly string Runtime = Path.Combine(Root, "runtime-v" + Version);
+        static string ActiveVersion = Version;
+        static string Runtime { get { return Path.Combine(Root, "runtime-v" + ActiveVersion); } }
+        static readonly string BaseRuntime = Path.Combine(Root, "runtime-v" + Version);
+        static readonly string ActiveFile = Path.Combine(Root, "active-runtime.txt");
+        static readonly string AutoOff = Path.Combine(Root, "auto-update.disabled");
+        static readonly string FailedFile = Path.Combine(Root, "failed-runtime.txt");
+        static readonly object EngineLock = new object();
+        static readonly Regex ReleaseVersion = new Regex(@"^[0-9]+\.[0-9]+\.[0-9]+$");
         static readonly string SettingsFile = Path.Combine(Root, "settings.json");
         static readonly string LogFile = Path.Combine(Root, "universal-diagnostic.log");
-        static readonly string NodeFile = Path.Combine(Runtime, "node.exe");
-        static readonly string BridgeFile = Path.Combine(Runtime, "tailscale-bridge.exe");
-        static readonly string ServerFile = Path.Combine(Runtime, "src", "server.mjs");
+        static string NodeFile { get { return Path.Combine(BaseRuntime, "node.exe"); } }
+        static readonly string BridgeFile = Path.Combine(BaseRuntime, "tailscale-bridge.exe");
+        static string ServerFile { get { return Path.Combine(Runtime, "src", "server.mjs"); } }
         static readonly string ChatURL = "http://127.0.0.1:8787/chat";
 
         readonly object sync = new object();
@@ -77,7 +84,11 @@ namespace CHKUniversalControl
         string publicUrl = "";
         string nodeBaseUrl = "";
         bool busy = false;
-        bool exiting = false;
+        volatile bool exiting = false;
+        bool ready = false;
+        DateTime nextCheck = DateTime.UtcNow.AddMinutes(2), nextRecovery=DateTime.MinValue;
+        readonly Label updateInfo = new Label();
+        readonly CheckBox autoUpdate = new CheckBox();
         string lastBridgeError = "";
 
         public MainPanel()
@@ -87,8 +98,8 @@ namespace CHKUniversalControl
             BackColor = Color.FromArgb(13, 23, 40);
             ForeColor = Color.White;
             Font = new Font("Segoe UI", 10F);
-            ClientSize = new Size(670, 750);
-            MinimumSize = new Size(600, 705);
+            ClientSize = new Size(670, 825);
+            MinimumSize = new Size(685, 865);
             StartPosition = FormStartPosition.CenterScreen;
 
             var heading = new Label { Text = "CHK SERVEUR PC UNIVERSEL", Left = 22, Top = 20,
@@ -178,6 +189,10 @@ namespace CHKUniversalControl
             diagnostics.ForeColor = Color.LightGray;
             diagnostics.Text = "Les erreurs et les étapes de démarrage s'affichent ici.";
             Controls.Add(diagnostics);
+            autoUpdate.Text="Mises à jour automatiques du moteur";autoUpdate.Left=25;autoUpdate.Top=735;autoUpdate.Width=365;autoUpdate.Checked=!File.Exists(AutoOff);
+            autoUpdate.CheckedChanged+=delegate {try{if(autoUpdate.Checked){if(File.Exists(AutoOff))File.Delete(AutoOff);nextCheck=DateTime.UtcNow;}else File.WriteAllText(AutoOff,"disabled");}catch(Exception e){ShowError(e);}};Controls.Add(autoUpdate);
+            var checkUpdate=new Button{Text="Vérifier maintenant",Left=420,Top=730,Width=225,Height=32};checkUpdate.Click+=delegate{QueueMaintenance(true);};Controls.Add(checkUpdate);
+            updateInfo.Left=25;updateInfo.Top=772;updateInfo.Width=620;updateInfo.Height=40;updateInfo.Text="Moteur dynamique · GitHub Releases";Controls.Add(updateInfo);
 
             tray.Icon = SystemIcons.Application;
             tray.Text = "CHK SERVEUR PC - MCP universel";
@@ -214,6 +229,7 @@ namespace CHKUniversalControl
                     copy.Enabled = !String.IsNullOrEmpty(publicUrl);
                 }
             };
+            tick.Tick += delegate { QueueMaintenance(false); };
             tick.Start();
         }
 
@@ -296,12 +312,12 @@ namespace CHKUniversalControl
             }
         }
         static void InstallResources() {
-            Directory.CreateDirectory(Runtime);
+            Directory.CreateDirectory(BaseRuntime);
             string stableBridge = Path.Combine(Root, "runtime-v0.6.0", "tailscale-bridge.exe");
-            string oauthScript = Path.Combine(Runtime, "public", "oauth-login.js");
+            string oauthScript = Path.Combine(BaseRuntime, "public", "oauth-login.js");
             bool oldBridgeAvailable = File.Exists(stableBridge);
             if (!File.Exists(NodeFile) || (!File.Exists(BridgeFile) && !oldBridgeAvailable) ||
-                !File.Exists(ServerFile) || !File.Exists(oauthScript)) {
+                !File.Exists(Path.Combine(BaseRuntime,"src","server.mjs")) || !File.Exists(oauthScript)) {
                 using (var resource = Assembly.GetExecutingAssembly().GetManifestResourceStream("chk.runtime")) {
                     if (resource == null) throw new Exception("Le package Windows ne contient pas les programmes nécessaires.");
                     using(var zip = new ZipArchive(resource, ZipArchiveMode.Read)) {
@@ -311,8 +327,8 @@ namespace CHKUniversalControl
                             // the user's 0.6.0 binary already runs correctly.
                             // Never replace that known-good binary during upgrade.
                             if (oldBridgeAvailable && entry.Name.Equals("tailscale-bridge.exe", StringComparison.OrdinalIgnoreCase)) continue;
-                            var path = Path.GetFullPath(Path.Combine(Runtime, entry.FullName.Replace('/', Path.DirectorySeparatorChar)));
-                            if (!path.StartsWith(Path.GetFullPath(Runtime) + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
+                            var path = Path.GetFullPath(Path.Combine(BaseRuntime, entry.FullName.Replace('/', Path.DirectorySeparatorChar)));
+                            if (!path.StartsWith(Path.GetFullPath(BaseRuntime) + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
                                 throw new Exception("Archive invalide : chemin interdit.");
                             Directory.CreateDirectory(Path.GetDirectoryName(path));
                             entry.ExtractToFile(path, true);
@@ -332,9 +348,11 @@ namespace CHKUniversalControl
                     UpdateStatus("Installation du serveur sur ton ordinateur (sans modifier PC-SALON)...");
                     Config();
                     InstallResources();
+                    LoadActive();
                     RecoverPreviousRuntime();
-                    StartNode(false);
+                    try{StartNode(false);}catch{if(ActiveVersion==Version)throw;StopOwnedNode();ActiveVersion=Version;SaveActive();StartNode(false);}
                     StartBridge();
+                    ready=true;
                     // Autostart is optional: security software can deny copying a new
                     // unsigned EXE or updating the registry. Neither failure should
                     // take down the already-running, healthy local MCP server.
@@ -356,7 +374,7 @@ namespace CHKUniversalControl
                 using(var response=req.GetResponse())
                 using(var reader = new StreamReader(response.GetResponseStream())) {
                     var health = serializer.Deserialize<Dictionary<string,object>>(reader.ReadToEnd());
-                    return health.ContainsKey("version") && Convert.ToString(health["version"]) == Version
+                    return health.ContainsKey("version") && Convert.ToString(health["version"]) == ActiveVersion
                         && health.ContainsKey("browser_protocol") && Convert.ToInt32(health["browser_protocol"]) >= 2;
                 }
             } catch { return false; }
@@ -412,13 +430,12 @@ namespace CHKUniversalControl
             if(pid<=0)throw new Exception("Ancien serveur détecté mais PID introuvable. Aucun processus arrêté.");
             using(var old=Process.GetProcessById(pid)) {
                 string executable=old.MainModule.FileName;
-                if(!IsOwnRuntimeBinary(Root,executable,"node.exe") ||
-                    String.Equals(Path.GetFullPath(executable),Path.GetFullPath(NodeFile),StringComparison.OrdinalIgnoreCase))
+                if(!IsOwnRuntimeBinary(Root,executable,"node.exe"))
                     throw new Exception("Le port 8787 appartient à un processus non reconnu. Aucun arrêt automatique.");
                 // Refuse to replace a newer or unrecognized version.
                 System.Version previous;
                 var label=Path.GetFileName(Path.GetDirectoryName(executable)).Substring("runtime-v".Length);
-                if(!System.Version.TryParse(label,out previous) || previous.CompareTo(new System.Version(Version))>=0)
+                if(!System.Version.TryParse(label,out previous) || previous.CompareTo(new System.Version(ActiveVersion))>=0)
                     throw new Exception("Version existante non remplaçable automatiquement.");
                 var confirmation=(DialogResult)Invoke((Func<DialogResult>)delegate {
                     return MessageBox.Show(this,"Ancien moteur CHK "+label+" encore actif. Le remplacer par "+Version+" ?\n\nLes dossiers, comptes et clés Tailscale sont conservés. Les commandes en cours peuvent être interrompues.",
@@ -453,7 +470,8 @@ namespace CHKUniversalControl
             UpdateStatus("Ancien moteur arrêté. Installation de la version "+Version+".");
         }
 
-        void StartNode(bool restart) {
+        void StartNode(bool restart) { lock(EngineLock){StartNodeCore(restart);} }
+        void StartNodeCore(bool restart) {
             if (restart) {
                 // Do not try starting a second Node process if an older launcher
                 // already owns port 8787. It would fail to bind the same port.
@@ -492,7 +510,7 @@ namespace CHKUniversalControl
             if (!node.Start()) throw new Exception("Windows refuse d'ouvrir Node MCP.");
             node.BeginOutputReadLine(); node.BeginErrorReadLine();
             for (int i=0;i<40;i++) {
-                if(LocalCompatible()) { UpdateStatus("MCP universel " + Version + " actif (127.0.0.1:8787)"); return; }
+                if(LocalCompatible()) { UpdateStatus("MCP universel " + ActiveVersion + " actif (127.0.0.1:8787)"); return; }
                 if(node.HasExited) throw new Exception("Le moteur Node s'est fermé : voir diagnostic.log.");
                 Thread.Sleep(250);
             }
@@ -638,13 +656,119 @@ namespace CHKUniversalControl
                 } catch(Exception e) { ShowError(e); }
             });
         }
+        static void LoadActive(){
+            ActiveVersion=Version;
+            try{if(File.Exists(ActiveFile)){string v=File.ReadAllText(ActiveFile).Trim();if(ReleaseVersion.IsMatch(v)&&new System.Version(v)>=new System.Version(Version)&&File.Exists(Path.Combine(Root,"runtime-v"+v,"src","server.mjs")))ActiveVersion=v;}}catch{}
+        }
+        static void SaveActive(){
+            string tmp=ActiveFile+".new";File.WriteAllText(tmp,ActiveVersion,new UTF8Encoding(false));
+            if(File.Exists(ActiveFile))File.Replace(tmp,ActiveFile,ActiveFile+".bak");else File.Move(tmp,ActiveFile);
+        }
+        void UpdateLabel(string s){
+            Log("UPDATE "+s);
+            if(!IsDisposed&&IsHandleCreated)BeginInvoke((Action)delegate{updateInfo.Text=s;});
+        }
+        void StopOwnedNode(){
+            if(IsProcessRunning(node)){node.Kill();if(!node.WaitForExit(10000))throw new Exception("Moteur CHK encore actif");}
+            node=null;
+            if(ListenerPid(8787)!=0)throw new Exception("Port occupé : aucun autre processus arrêté.");
+        }
+        sealed class UpdateClient : WebClient {
+            protected override WebRequest GetWebRequest(Uri address){var r=base.GetWebRequest(address);r.Timeout=30000;var h=r as HttpWebRequest;if(h!=null){h.ReadWriteTimeout=30000;h.AllowAutoRedirect=true;}return r;}
+        }
+        static UpdateClient GitHubClient(){
+            var c=new UpdateClient();c.Headers[HttpRequestHeader.UserAgent]="CHKUniversalControl/1.1";
+            c.Headers[HttpRequestHeader.Accept]="application/vnd.github+json";return c;
+        }
+        Dictionary<string,object> ReadJson(string raw){return new JavaScriptSerializer().Deserialize<Dictionary<string,object>>(raw);}
+        bool IsIdle(){
+            try{
+                using(var c=new UpdateClient()){
+                    c.Headers[HttpRequestHeader.ContentType]="application/json";
+                    string token=Convert.ToString(ReadJson(c.UploadString("http://127.0.0.1:8787/api/login","POST",serializer.Serialize(new Dictionary<string,object>{{"password",Config()["admin_password"]}})))["access_token"]);
+                    c.Headers[HttpRequestHeader.Authorization]="Bearer "+token;
+                    return Convert.ToInt32(ReadJson(c.DownloadString("http://127.0.0.1:8787/api/maintenance"))["active_jobs"])==0;
+                }
+            }catch{return false;}
+        }
+        void QueueMaintenance(bool manual){
+            if(!ready||exiting)return;
+            bool recover=!IsProcessRunning(node)&&!LocalHealthy()&&DateTime.UtcNow>=nextRecovery;
+            bool check=manual||(!File.Exists(AutoOff)&&DateTime.UtcNow>=nextCheck);
+            if(!recover&&!check)return;
+            lock(sync){if(busy)return;busy=true;}
+            nextCheck=DateTime.UtcNow.AddHours(6);nextRecovery=DateTime.UtcNow.AddMinutes(1);
+            ThreadPool.QueueUserWorkItem(delegate{
+                try{lock(EngineLock){
+                    if(exiting)return;
+                    if(recover){UpdateLabel("Redémarrage du moteur CHK");StartNodeCore(false);}
+                    if(check)CheckRuntimeUpdate();
+                }}catch(Exception e){UpdateLabel("Maintenance : "+e.Message);}
+                finally{lock(sync){busy=false;}}
+            });
+        }
+        static string Sha256(string path){using(var h=SHA256.Create())using(var input=File.OpenRead(path))return BitConverter.ToString(h.ComputeHash(input)).Replace("-","").ToLowerInvariant();}
+        void CheckRuntimeUpdate(){
+            if(exiting||!LocalCompatible()||!IsProcessRunning(node)){UpdateLabel("Moteur non contrôlé par ce lanceur : mise à jour reportée.");return;}
+            UpdateLabel("Recherche d'une version du moteur…");
+            const string repo="Chasmet/CHK-serveur-Universal-Control";
+            Dictionary<string,object> release;
+            using(var c=GitHubClient())release=ReadJson(c.DownloadString("https://api.github.com/repos/"+repo+"/releases/latest"));
+            if(Convert.ToBoolean(release["draft"])||Convert.ToBoolean(release["prerelease"]))return;
+            string tag=Convert.ToString(release["tag_name"]),prefix="chk-serveur-pc-v";
+            if(!tag.StartsWith(prefix,StringComparison.Ordinal))throw new Exception("Tag de publication invalide");
+            string version=tag.Substring(prefix.Length);
+            if(!ReleaseVersion.IsMatch(version)||new System.Version(version)<=new System.Version(ActiveVersion)){UpdateLabel("Moteur "+ActiveVersion+" à jour.");return;}
+            if(File.Exists(FailedFile)&&File.ReadAllText(FailedFile).Trim()==version){UpdateLabel("Version "+version+" écartée après échec ; ancienne version conservée.");return;}
+            Dictionary<string,object> asset=null;
+            foreach(object raw in (System.Collections.IEnumerable)release["assets"]){var a=raw as Dictionary<string,object>;if(a!=null&&Convert.ToString(a["name"])=="chk-runtime-v"+version+".zip")asset=a;}
+            if(asset==null){UpdateLabel("Publication "+version+" sans module compatible : conservée.");return;}
+            string expectedUrl="https://github.com/"+repo+"/releases/download/"+tag+"/chk-runtime-v"+version+".zip";
+            string digest=asset.ContainsKey("digest")?Convert.ToString(asset["digest"]):"";
+            long size=Convert.ToInt64(asset["size"]);
+            if(Convert.ToString(asset["browser_download_url"])!=expectedUrl||!Regex.IsMatch(digest,@"^sha256:[a-f0-9]{64}$")||size<=0||size>25000000)throw new Exception("Module non vérifiable (URL, SHA-256 ou taille)");
+            if(!IsIdle()){nextCheck=DateTime.UtcNow.AddMinutes(5);UpdateLabel("Mise à jour reportée : tâches en cours.");return;}
+            string zipPath=Path.Combine(Root,"runtime-download-"+version+".zip"),stage=Path.Combine(Root,"runtime-v"+version+".staging"),target=Path.Combine(Root,"runtime-v"+version);
+            try{
+                using(var c=GitHubClient())c.DownloadFile(expectedUrl,zipPath);
+                if(new FileInfo(zipPath).Length!=size||Sha256(zipPath)!=digest.Substring(7))throw new Exception("Empreinte SHA-256 incorrecte");
+                if(Directory.Exists(stage))Directory.Delete(stage,true);Directory.CreateDirectory(stage);
+                using(var zip=ZipFile.OpenRead(zipPath)){
+                    long expanded=0;int count=0;
+                    foreach(var entry in zip.Entries){
+                        if(String.IsNullOrEmpty(entry.Name))continue;
+                        string path=entry.FullName.Replace('\\','/');
+                        if(!Regex.IsMatch(path,@"^(src/[A-Za-z0-9_.-]+\.(mjs|json|py)|public/[A-Za-z0-9_.-]+\.(js|html)|package\.json)$")||++count>500||(expanded+=entry.Length)>50000000)throw new Exception("Archive moteur invalide");
+                        string dest=Path.Combine(stage,path.Replace('/',Path.DirectorySeparatorChar));Directory.CreateDirectory(Path.GetDirectoryName(dest));entry.ExtractToFile(dest,false);
+                    }
+                }
+                var manifest=ReadJson(File.ReadAllText(Path.Combine(stage,"package.json")));
+                if(Convert.ToString(manifest["version"])!=version||!File.Exists(Path.Combine(stage,"src","server.mjs"))||!File.Exists(Path.Combine(stage,"public","chat.html")))throw new Exception("Module incomplet ou version incorrecte");
+                using(var p=Process.Start(new ProcessStartInfo(NodeFile,"--check \""+Path.Combine(stage,"src","server.mjs")+"\""){UseShellExecute=false,CreateNoWindow=true})){
+                    if(!p.WaitForExit(15000)){p.Kill();throw new Exception("Validation syntaxique expirée");}if(p.ExitCode!=0)throw new Exception("Moteur invalide");
+                }
+                if(exiting||!IsIdle()){nextCheck=DateTime.UtcNow.AddMinutes(5);return;}
+                if(Directory.Exists(target))throw new Exception("Dossier version déjà présent ; aucune écrasement.");
+                Directory.Move(stage,target);
+                string previous=ActiveVersion;
+                StopOwnedNode();
+                string state=Path.Combine(Root,"data","server.json");
+                try{
+                    if(File.Exists(state))File.Copy(state,state+".before-"+version+"-"+DateTime.UtcNow.ToString("yyyyMMddHHmmssfff"),false);
+                    ActiveVersion=version;StartNodeCore(false);SaveActive();UpdateLabel("Moteur "+version+" installé automatiquement.");
+                }catch(Exception e){
+                    StopOwnedNode();ActiveVersion=previous;SaveActive();File.WriteAllText(FailedFile,version);StartNodeCore(false);
+                    throw new Exception("Retour automatique à "+previous+" : "+e.Message);
+                }
+            }finally{try{if(File.Exists(zipPath))File.Delete(zipPath);if(Directory.Exists(stage))Directory.Delete(stage,true);}catch{}}
+        }
         void SaveStartup() {
             var target = Path.Combine(Root, "CHK-SERVEUR-PC-UNIVERSEL-v" + Version + ".exe");
             if (!File.Exists(target)) File.Copy(Assembly.GetExecutingAssembly().Location, target);
             using(var key = Registry.CurrentUser.CreateSubKey(@"Software\Microsoft\Windows\CurrentVersion\Run"))
                 key.SetValue("CHKUniversalControl", "\"" + target + "\"", RegistryValueKind.String);
         }
-        void StopChildren() {
+        void StopChildren() { ready=false;
             try { if (bridge != null && !bridge.HasExited) bridge.Kill(); } catch { }
             try { if (node != null && !node.HasExited) node.Kill(); } catch { }
         }
@@ -680,7 +804,7 @@ namespace CHKUniversalControl
                         throw new Exception("Missing required files in packaged Windows executable");
                 }
             }
-            if(Version!="1.0.15")throw new Exception("Incorrect Windows launcher version");
+            if(Version!="1.1.0")throw new Exception("Incorrect Windows launcher version");
             if(!IsOwnRuntimeBinary(Root,Path.Combine(Root,"runtime-v1.0.4","node.exe"),"node.exe") ||
                IsOwnRuntimeBinary(Root,Path.Combine(Root,"other","node.exe"),"node.exe") ||
                IsOwnRuntimeBinary(Root,Path.Combine(Root,"runtime-v1.0.4","other.exe"),"node.exe") ||

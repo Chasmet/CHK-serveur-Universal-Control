@@ -30,7 +30,7 @@ $("loginform").onsubmit = async event => {
     $("loginpanel").hidden = true;
     $("chatpanel").hidden = false;
     $("status").textContent = "Connecté";
-    notice("");
+    notice("");refreshDash();loadAppCards(0);
   } catch (error) { notice(error.message); }
 };
 $("chatform").onsubmit = async event => {
@@ -172,3 +172,28 @@ $("activity").onclick=async()=>{try{
   const page=await request('/api/activity');line("Journal d’activité",page);
   if(page.next_offset!==null){let offset=page.next_offset;const more=node('button','Activités suivantes');more.onclick=async()=>{try{const p=await request('/api/activity?offset='+offset);line('Journal d’activité',p);offset=p.next_offset;more.disabled=offset===null;}catch(e){notice(e.message);}};$("messages").append(more);}
 }catch(e){notice(e.message);}};
+
+let appOffset=0,appNext=null,refreshing=false;
+async function refreshDash(){
+ if(!token||refreshing)return;refreshing=true;
+ try{const d=await request('/api/maintenance');$("metrics").replaceChildren();
+ for(const [label,value] of [["Moteur",d.version],["Applications",d.apps],["En ligne",d.online],["Connecteurs",d.connectors],["Capacités",d.tools],["Tâches actives",d.active_jobs],["À approuver",d.jobs.pending_approval||0],["RAM (Mo)",d.memory_mb]]){
+ const card=node("div");card.className="metric";card.append(node("small",label),node("strong",String(value)));$("metrics").append(card);}
+ $("maintenanceinfo").textContent="Moteur actif depuis "+Math.floor(d.uptime_seconds/60)+" min · les mises à jour automatiques sont gérées par le lanceur Windows · tâches persistantes.";
+ }catch(e){notice(e.message);}finally{refreshing=false;}
+}
+async function loadAppCards(offset){
+ try{const d=await request('/api/apps?limit=12&offset='+offset+'&query='+encodeURIComponent($("appquery").value));appOffset=offset;appNext=d.next_offset;$("appgrid").replaceChildren();
+ for(const a of d.apps){const card=node("article");card.className="appcard";card.append(node("h3",a.name));
+ const status=node("p",a.online===true?"En ligne":a.online===false?"Hors ligne":"Module local");status.className=a.online?"online":"offline";card.append(status,node("p",a.capabilities.length+" outils"));
+ const details=node("details");details.append(node("summary","Catalogue des commandes"));for(const c of a.capabilities)details.append(node("p",c.name+" · "+(c.readOnly?"Lecture":"Action")+" — "+(c.description||"")));card.append(details);$("appgrid").append(card);}
+ $("apppage").textContent=d.total?String(offset+1)+"–"+String(offset+d.apps.length)+" / "+d.total:"Aucune application";$("appprev").disabled=offset===0;$("appnext").disabled=appNext===null;
+ }catch(e){notice(e.message);}
+}
+$("refreshdash").onclick=()=>{refreshDash();loadAppCards(appOffset);};
+$("appsearch").onclick=()=>loadAppCards(0);
+$("appprev").onclick=()=>loadAppCards(Math.max(0,appOffset-12));
+$("appnext").onclick=()=>{if(appNext!==null)loadAppCards(appNext);};
+$("invite").onclick=async()=>{try{if(!confirm("Créer une invitation à usage unique pour une application de confiance ?"))return;const r=await request('/api/invites',{});$("inviteout").textContent=r.invite+" · expire à "+new Date(r.expires_at).toLocaleTimeString();}catch(e){notice(e.message);}};
+$("logout").onclick=()=>{token="";$("inviteout").textContent="";$("metrics").replaceChildren();$("appgrid").replaceChildren();$("messages").replaceChildren();$("connectorrows").replaceChildren();$("chatpanel").hidden=true;$("loginpanel").hidden=false;$("status").textContent="Non connecté";};
+setInterval(()=>{if(token&&!document.hidden)refreshDash();},15000);
