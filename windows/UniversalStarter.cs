@@ -838,9 +838,15 @@ namespace CHKUniversalControl
                         zip.GetEntry("src/browser-capabilities.json")==null || zip.GetEntry("src/version.mjs")==null ||
                         zip.GetEntry("public/chat.html")==null || zip.GetEntry("public/oauth-login.js")==null)
                         throw new Exception("Missing required files in packaged Windows executable");
+                    var manifestEntry=zip.GetEntry("package.json");
+                    if(manifestEntry==null)throw new Exception("Missing embedded package.json");
+                    using(var reader=new StreamReader(manifestEntry.Open())) {
+                        var manifest=new JavaScriptSerializer().Deserialize<Dictionary<string,object>>(reader.ReadToEnd());
+                        if(!manifest.ContainsKey("version") || Convert.ToString(manifest["version"])!=Version)
+                            throw new Exception("Embedded runtime and launcher version mismatch");
+                    }
                 }
             }
-            if(Version!="1.1.2")throw new Exception("Incorrect Windows launcher version");
             if(!IsOwnRuntimeBinary(Root,Path.Combine(Root,"runtime-v1.0.4","node.exe"),"node.exe") ||
                IsOwnRuntimeBinary(Root,Path.Combine(Root,"other","node.exe"),"node.exe") ||
                IsOwnRuntimeBinary(Root,Path.Combine(Root,"runtime-v1.0.4","other.exe"),"node.exe") ||
