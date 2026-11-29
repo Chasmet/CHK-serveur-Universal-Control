@@ -52,7 +52,7 @@ namespace CHKUniversalControl
 
     sealed class MainPanel : Form
     {
-        const string Version = "1.1.2";
+        const string Version = "1.1.4";
         static readonly string Root = Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "CHKUniversalControl");
         static string ActiveVersion = Version;
@@ -714,9 +714,11 @@ namespace CHKUniversalControl
                     c.Headers[HttpRequestHeader.ContentType]="application/json";
                     string token=Convert.ToString(ReadJson(c.UploadString("http://127.0.0.1:8787/api/login","POST",serializer.Serialize(new Dictionary<string,object>{{"password",Config()["admin_password"]}})))["access_token"]);
                     c.Headers[HttpRequestHeader.Authorization]="Bearer "+token;
-                    return Convert.ToInt32(ReadJson(c.DownloadString("http://127.0.0.1:8787/api/maintenance"))["active_jobs"])==0;
+                    int count=Convert.ToInt32(ReadJson(c.DownloadString("http://127.0.0.1:8787/api/maintenance"))["active_jobs"]);
+                    if(count>0)throw new Exception(count+" tâche(s) en file ou en cours ; consulte le tableau de bord.");
+                    return true;
                 }
-            }catch{return false;}
+            }catch(Exception e){throw new Exception("Contrôle avant mise à jour : "+e.Message,e);}
         }
         void QueueMaintenance(bool manual){
             if(!ready||exiting){if(manual)UpdateLabel("Démarre le serveur avant de rechercher une mise à jour.");return;}
