@@ -10,8 +10,8 @@
   function explain(code, status) {
     if (code === "invalid_password") return "Mot de passe incorrect. Copie le mot de passe administrateur dans CHK SERVEUR PC UNIVERSEL.";
     if (code === "too_many_attempts") return "Trop de tentatives. Attends quelques minutes avant de réessayer.";
-    if (code === "invalid_oauth_request") return "La session d’autorisation a expiré. Repars de ChatGPT > Plugins et relance la connexion OAuth.";
-    return "Échec de l’autorisation (HTTP " + status + "). Réessaie depuis ChatGPT et consulte le diagnostic du serveur.";
+    if (code === "invalid_oauth_request") return "La session d’autorisation a expiré. Repars de ton assistant IA et relance la connexion OAuth.";
+    return "Échec de l’autorisation (HTTP " + status + "). Réessaie depuis ton assistant IA et consulte le diagnostic du serveur.";
   }
   form.addEventListener("submit", async event => {
     event.preventDefault();
@@ -42,11 +42,29 @@
         return;
       }
       const next = payload?.redirect_to;
-      if (typeof next !== "string" || !/^https:\/\/chatgpt\.com\//.test(next)) {
-        feedback.textContent = "Le serveur n’a pas renvoyé une adresse de retour ChatGPT valide. Consulte le diagnostic.";
+      // The server already checks the registered callback. Independently bind
+      // the browser navigation to the exact callback of this authorization.
+      let valid = false;
+      try {
+        const query = new URL(location.href).searchParams;
+        const expected = new URL(query.get("redirect_uri"));
+        const actual = new URL(next);
+        const local = expected.protocol === "http:" && ["localhost", "127.0.0.1", "[::1]"].includes(expected.hostname);
+        const supported = expected.protocol === "https:" || local || expected.href === "fr.sync30.lesfaits://oauth/callback";
+        const code = actual.searchParams.get("code");
+        if (supported && !expected.username && !expected.password && !expected.hash &&
+            typeof next === "string" && /^chkc_[a-f0-9]{36}$/.test(code || "")) {
+          expected.searchParams.set("code", code);
+          if (query.has("state")) expected.searchParams.set("state", query.get("state"));
+          expected.searchParams.set("iss", location.origin);
+          valid = actual.href === expected.href;
+        }
+      } catch { valid = false; }
+      if (!valid) {
+        feedback.textContent = "Le serveur n’a pas renvoyé l’adresse de retour OAuth attendue. Consulte le diagnostic.";
         return;
       }
-      feedback.textContent = "Mot de passe accepté. Retour vers ChatGPT…";
+      feedback.textContent = "Mot de passe accepté. Retour vers ton assistant IA…";
       window.location.assign(next);
     } catch (error) {
       feedback.textContent = error?.name === "AbortError"
