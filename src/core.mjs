@@ -178,6 +178,29 @@ export class Store {
     });
     return {ok:true,id,capability_count:count};
   }
+  /** Only the explicitly reviewed CHK Crypto read capabilities may be added by a paired agent.
+   * Keep the legacy nine-tool manifest supported for existing APKs.
+   * No arbitrary capabilities or privilege changes, no new registration.
+   */
+  async extendCryptoCapabilities(id, input) {
+    const app = this.state.apps[id];
+    if (!app || app.system || app.name !== "CHK Crypto Analyse 2") throw Error("invalid_crypto_app");
+    const visualRead = ["ui_status","ui_inspect","ui_capture"];
+    const visualWrite = ["ui_click","ui_tap","ui_long_press","ui_swipe","ui_type","ui_back"];
+    const read = ["portfolio_snapshot","tracking_status","app_diagnostics","market_watch_status","bot_rules_summary","bybit_spot_universe","bybit_spot_tickers","bybit_market_scan","bybit_kline","bybit_orderbook","bybit_indicators","bybit_exchange_time","bybit_live_wallet","bybit_live_permissions","bybit_live_orders","bybit_order_history","bybit_live_executions","binance_live_wallet","binance_live_orders","binance_live_executions","local_accounting_snapshot","local_alerts","local_bot_details","local_chart_state","local_tracking_walls","local_tracking_history","local_tracking_notes","bybit_instrument_rules"];
+    const legacy = new Map([...visualRead.map(n => [n,true]),...visualWrite.map(n => [n,false])]);
+    const full = new Map([...legacy,...read.map(n => [n,true])]);
+    const source = input?.capabilities;
+    if (!Array.isArray(source)) throw Error("invalid_crypto_capabilities");
+    const expected = source.length === legacy.size ? legacy : full;
+    if (source.length !== expected.size || new Set(source.map(c=>c?.name)).size !== expected.size ||
+        source.some(c=>!c || !expected.has(c.name) || c.readOnly !== expected.get(c.name)))
+      throw Error("invalid_crypto_capabilities");
+    // Discard extra metadata, schemas and automation flags supplied by the device.
+    return this.extendCapabilities(id, {capabilities: source.map(c=>({
+      name:c.name,readOnly:c.readOnly,description:clean(c.description,150)
+    }))});
+  }
   async extendVisualCapabilities(id, input) {
     const allowed = new Set(["ui_status", "ui_inspect", "ui_capture",
       "ui_click", "ui_tap", "ui_long_press", "ui_swipe", "ui_type", "ui_back"]);

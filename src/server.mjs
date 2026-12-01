@@ -156,7 +156,7 @@ export async function buildServer(opts = {}) {
           return json(res, 200, store.state.apps[id]?.name === "CHK Agent Browser Android · Local 3"
             ? await store.extendBrowserCapabilities(id, body)
             : store.state.apps[id]?.name === "CHK Crypto Analyse 2"
-              ? await store.extendVisualCapabilities(id, body)
+              ? await store.extendCryptoCapabilities(id, body)
               : await store.extendCapabilities(id, body));
         if (bits[4] === "poll" && req.method === "GET") return json(res, 200, { task: await store.poll(id) });
         if (bits[4] === "result" && req.method === "POST") return json(res, 200, { task: await store.result(id, body.task_id, body.result) });
