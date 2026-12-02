@@ -34,6 +34,42 @@ export function createSecurity(config, store) {
         || (config.allowLocalOAuth && u.protocol === "http:" && ["127.0.0.1", "localhost"].includes(u.hostname) && !u.pathname.includes(".."));
     } catch { return false; }
   };
+  // Gemini may register several official callback URLs together. Require one
+  // exact owner-approved URI and still require exact approval at authorization.
+  const googleRedirect = uri => typeof uri === "string" &&
+    /^https:\/\/oauth-redirect(?:-sandbox|-test)?\.googleusercontent\.com\/[ra]\/[A-Za-z0-9_-]{1,256}$/.test(uri);
+  const geminiRegistration = uris => Array.isArray(uris) && uris.length > 0 &&
+    uris.length <= 12 && uris.every(googleRedirect) && uris.some(uri => allowedUri(uri));
+  const resourceMatches = (value, client) => value === resource ||
+    (client?.provider === "Gemini" && (value === null || value === undefined));
+  function authenticateClient(req, body) {
+    if (body.client_assertion || body.client_assertion_type) return false;
+    const authorization = req.headers.authorization || "";
+    let id = body.client_id, secret = body.client_secret, method = "none";
+    if (/^Basic /i.test(authorization)) {
+      if (secret !== undefined || id !== undefined) return false;
+      try {
+        const decoded = Buffer.from(authorization.slice(6), "base64").toString("utf8");
+        const split = decoded.indexOf(":");
+        if (split < 1) return false;
+        const unform = value => decodeURIComponent(value.replace(/\+/g, " "));
+        id = unform(decoded.slice(0, split));
+        secret = unform(decoded.slice(split + 1));
+        method = "client_secret_basic";
+      } catch { return false; }
+    } else if (authorization) {
+      // Existing public clients may use no HTTP authentication at the token endpoint.
+      return false;
+    } else if (secret !== undefined) method = "client_secret_post";
+    if (typeof id !== "string" || !Object.hasOwn(store.state.clients, id)) return false;
+    const client = store.state.clients[id];
+    if (!client || client.enabled === false) return false;
+    const expected = client.token_endpoint_auth_method || "none";
+    if (method !== expected) return false;
+    if (expected !== "none" && (typeof secret !== "string" || !client.client_secret_hash ||
+      !safeEqual(hash(secret), client.client_secret_hash))) return false;
+    return id;
+  }
   // Only explicitly known HTTPS metadata documents can be fetched. No arbitrary URLs or redirects.
   const publishedProvider = id => {
     if (id === "https://chatgpt.com/oauth/client.json" || /^https:\/\/chatgpt\.com\/oauth\/[a-zA-Z0-9_-]{6,160}\/client\.json$/.test(id)) return "ChatGPT";
@@ -47,6 +83,7 @@ export function createSecurity(config, store) {
     if (host === "grok.com") return "Grok";
     if (host === "claude.ai" || host === "claude.com") return "Claude";
     if (host === "console.mistral.ai") return "Mistral";
+    if (googleRedirect(uri)) return "Gemini";
     return "Client MCP";
   };
   const metadataCache = new Map();
@@ -123,7 +160,7 @@ export function createSecurity(config, store) {
     const client = publishedProvider(clientId || "") ? await publishedClient(clientId) : existing;
     if (query.get("response_type") !== "code" || !client || client.enabled === false || !client.redirect_uris.includes(redirect) ||
         !allowedUri(redirect) || query.get("code_challenge_method") !== "S256" ||
-        !/^[A-Za-z0-9_-]{43,128}$/.test(codeChallenge || "") || query.get("resource") !== resource ||
+        !/^[A-Za-z0-9_-]{43,128}$/.test(codeChallenge || "") || !resourceMatches(query.get("resource"), client) ||
         (query.get("scope") && query.get("scope").split(" ").some(s => !scope.split(" ").includes(s)))) throw Error("invalid_oauth_request");
     return { clientId, redirect, challenge: codeChallenge, requestedScope: query.get("scope") || scope, ...(client.published ? {publishedClient:client} : {}) };
   }
@@ -136,7 +173,7 @@ export function createSecurity(config, store) {
       return json(res, 200, {
         issuer, authorization_endpoint: issuer + "/oauth/authorize", token_endpoint: issuer + "/oauth/token",
         registration_endpoint: issuer + "/oauth/register", response_types_supported: ["code"],
-        grant_types_supported: ["authorization_code", "refresh_token"], token_endpoint_auth_methods_supported: ["none"],
+        grant_types_supported: ["authorization_code", "refresh_token"], token_endpoint_auth_methods_supported: ["none", "client_secret_post", "client_secret_basic"],
         code_challenge_methods_supported: ["S256"], scopes_supported: scope.split(" "),
         client_id_metadata_document_supported: true,
         authorization_response_iss_parameter_supported: true
@@ -145,8 +182,11 @@ export function createSecurity(config, store) {
     if (path === "/oauth/register" && req.method === "POST") {
       const input = body;
       const uris = input.redirect_uris;
-      if (!Array.isArray(uris) || uris.length === 0 || uris.length > 5 || !uris.every(allowedUri) ||
-          (input.token_endpoint_auth_method && input.token_endpoint_auth_method !== "none")) return json(res, 400, { error: "invalid_client_metadata" });
+      const gemini = geminiRegistration(uris);
+      const method = input.token_endpoint_auth_method || "none";
+      if ((!gemini && (!Array.isArray(uris) || uris.length === 0 || uris.length > 5 || !uris.every(allowedUri))) ||
+          !(gemini ? ["none", "client_secret_post", "client_secret_basic"] : ["none"]).includes(method))
+        return json(res, 400, { error: "invalid_client_metadata" });
       // Bound unauthenticated bursts, never the lifetime connector count.
       const ip = req.socket.remoteAddress || "unknown";
       const clock = now();
@@ -156,10 +196,16 @@ export function createSecurity(config, store) {
         return json(res, 429, { error: "registration_busy_retry" }, { "retry-after": "60" });
       rate.count++; registrations.set(ip, rate);
       const id = "chk_" + uid();
+      const secret = method === "none" ? null : randomBytes(32).toString("base64url");
+      const name = gemini ? "Gemini" : clean(input.client_name, 80);
       await store.change(s => {
-        s.clients[id] = { redirect_uris: uris, client_name: clean(input.client_name, 80), enabled: true, app_ids: null, created_at: now() };
+        s.clients[id] = { redirect_uris: uris, client_name: name, enabled: true, app_ids: null, created_at: now(),
+          ...(gemini ? {provider:"Gemini", token_endpoint_auth_method:method} : {}),
+          ...(secret ? {client_secret_hash:hash(secret)} : {}) };
       });
-      return json(res, 201, { client_id: id, client_name: clean(input.client_name, 80), redirect_uris: uris, token_endpoint_auth_method: "none", grant_types: ["authorization_code", "refresh_token"], response_types: ["code"], client_id_issued_at: Math.floor(now() / 1000) });
+      return json(res, 201, { client_id: id, client_name: name, redirect_uris: uris, token_endpoint_auth_method: method,
+        ...(secret ? {client_secret:secret, client_secret_expires_at:0} : {}),
+        grant_types: ["authorization_code", "refresh_token"], response_types: ["code"], client_id_issued_at: Math.floor(now() / 1000) });
     }
     if (path === "/oauth/authorize" && ["GET", "POST"].includes(req.method)) {
       let meta;
@@ -208,12 +254,14 @@ export function createSecurity(config, store) {
       return res.end();
     }
     if (path === "/oauth/token" && req.method === "POST") {
-      if (body.client_assertion || body.client_assertion_type || body.client_secret) return json(res,400,{error:"invalid_client"});
+      const authenticatedId = authenticateClient(req, body);
+      if (!authenticatedId) return json(res,400,{error:"invalid_client"});
+      const authenticatedClient = store.state.clients[authenticatedId];
       if (body.grant_type === "authorization_code") {
         const saved = store.state.codes[hash(body.code || "")];
-        if (!saved || saved.expires < now() || saved.clientId !== body.client_id || !store.state.clients[saved.clientId]
+        if (!saved || saved.expires < now() || saved.clientId !== authenticatedId || !store.state.clients[saved.clientId]
             || store.state.clients[saved.clientId].enabled === false || saved.redirect !== body.redirect_uri ||
-            body.resource !== resource || !/^[A-Za-z0-9._~-]{43,128}$/.test(body.code_verifier || "")) return json(res, 400, { error: "invalid_grant" });
+            !resourceMatches(body.resource, authenticatedClient) || !/^[A-Za-z0-9._~-]{43,128}$/.test(body.code_verifier || "")) return json(res, 400, { error: "invalid_grant" });
         const challenge = createHash("sha256").update(body.code_verifier).digest("base64url");
         if (!safeEqual(saved.challenge, challenge)) return json(res, 400, { error: "invalid_grant" });
         const refresh = "chkr_" + uid() + uid();
@@ -228,16 +276,20 @@ export function createSecurity(config, store) {
       }
       if (body.grant_type === "refresh_token") {
         const saved = store.state.refresh[hash(body.refresh_token || "")];
-        if (!saved || saved.expires < now() || saved.clientId !== body.client_id || !store.state.clients[saved.clientId] || store.state.clients[saved.clientId].enabled === false || body.resource !== resource) return json(res, 400, { error: "invalid_grant" });
+        if (!saved || saved.expires < now() || saved.clientId !== authenticatedId || !store.state.clients[saved.clientId] || store.state.clients[saved.clientId].enabled === false || !resourceMatches(body.resource, authenticatedClient)) return json(res, 400, { error: "invalid_grant" });
         if (saved.connectorId && (!store.state.connectors[saved.connectorId]
             || store.state.connectors[saved.connectorId].enabled === false)) return json(res, 400, { error: "invalid_grant" });
-        const refresh = "chkr_" + uid() + uid();
+        // Google persistent linking expects the same refresh token. Other
+        // providers retain the existing rotation policy.
+        const persistent = authenticatedClient.provider === "Gemini";
+        const refresh = persistent ? body.refresh_token : "chkr_" + uid() + uid();
         const connectorId = saved.connectorId || "conn_" + uid();
         await store.change(s => {
           delete s.refresh[hash(body.refresh_token)];
           if (!s.connectors[connectorId]) s.connectors[connectorId] = {client_id:saved.clientId,
             client_name:s.clients[saved.clientId].client_name,enabled:true,app_ids:s.clients[saved.clientId].app_ids?.slice() ?? null,created_at:now()};
-          s.refresh[hash(refresh)] = {...saved, connectorId};
+          s.refresh[hash(refresh)] = {...saved, connectorId,
+            ...(persistent ? {expires:now()+30*86400000} : {})};
         });
         return json(res, 200, { access_token: token("owner", saved.requestedScope, saved.clientId, connectorId), connector_id: connectorId, token_type: "Bearer", expires_in: 3600, refresh_token: refresh, scope: saved.requestedScope });
       }
