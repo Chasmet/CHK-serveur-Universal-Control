@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createHash, randomBytes } from "node:crypto";
@@ -20,10 +20,11 @@ async function setup(t, extra = {}) {
     await new Promise(resolve => server.close(resolve));
     await rm(dir, { recursive: true, force: true });
   });
-  const request = async (path, { method = "GET", bearer = "", body, form = false, redirect = "follow", accept = "" } = {}) => {
+  const request = async (path, { method = "GET", bearer = "", body, form = false, redirect = "follow", accept = "", basic = "" } = {}) => {
     const headers = {};
     if (accept) headers.accept = accept;
     if (bearer) headers.authorization = "Bearer " + bearer;
+    if (basic) headers.authorization = "Basic " + basic;
     if (body) headers["content-type"] = form ? "application/x-www-form-urlencoded" : "application/json";
     return fetch(url + path, { method, headers, body: body ? (form ? new URLSearchParams(body) : JSON.stringify(body)) : undefined, redirect });
   };
@@ -287,4 +288,81 @@ test("Multi-assistant CIMD, DCR and owner-managed redirect coexist without bypas
   await connect((await reg.json()).client_id,uri);
   assert.equal((await request("/api/oauth-redirects",{method:"PUT",bearer:access_token,body:{uri,enabled:false}})).status,200);
   assert.equal((await register(uri)).status,400);
+});
+
+test("Gemini confidential DCR is isolated, exact callback consent and PKCE enforced", async t => {
+  const {request, options, access_token, file} = await setup(t);
+  const redirect_uri = "https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-test123";
+  const extraUri = "https://oauth-redirect-test.googleusercontent.com/r/user_bound_custom-mcp-test123";
+  const sandboxUri = "https://oauth-redirect-sandbox.googleusercontent.com/a/user_bound_custom-mcp-test123";
+  const uris = [redirect_uri, extraUri, sandboxUri,
+    "https://oauth-redirect.googleusercontent.com/a/user_bound_custom-mcp-test123",
+    "https://oauth-redirect-sandbox.googleusercontent.com/r/user_bound_custom-mcp-test123",
+    "https://oauth-redirect-test.googleusercontent.com/a/user_bound_custom-mcp-test123"];
+  const resource = options.base + "/mcp";
+  const register = (method, redirect_uris=uris) => request("/oauth/register",{method:"POST",body:{
+    client_name:"Google",redirect_uris,token_endpoint_auth_method:method}});
+  assert.equal((await register("client_secret_post")).status,400);
+  assert.equal((await request("/api/oauth-redirects",{method:"PUT",bearer:access_token,body:{uri:redirect_uri,enabled:true}})).status,200);
+  assert.equal((await register("client_secret_post",[redirect_uri,"https://evil.example/r/abc"])).status,400);
+  assert.equal((await register("client_secret_post",["https://claude.ai/api/mcp/auth_callback"])).status,400);
+  const reg = await register("client_secret_post");
+  assert.equal(reg.status,201);
+  const client = await reg.json();
+  assert.equal(client.token_endpoint_auth_method,"client_secret_post");
+  assert.ok(client.client_secret.length>=43);
+  assert.equal(client.client_secret_expires_at,0);
+  const disk = await readFile(file,"utf8");
+  assert.ok(!disk.includes(client.client_secret));
+  assert.equal(JSON.parse(disk).clients[client.client_id].client_secret_hash,createHash("sha256").update(client.client_secret).digest("hex"));
+  const verifier = randomBytes(40).toString("base64url");
+  const query = new URLSearchParams({response_type:"code",client_id:client.client_id,redirect_uri,
+    code_challenge_method:"S256",code_challenge:createHash("sha256").update(verifier).digest("base64url"),state:"state",scope:"mcp:read"});
+  const wrong = new URLSearchParams(query); wrong.set("redirect_uri",extraUri);
+  assert.equal((await request("/oauth/authorize?"+wrong)).status,400);
+  const wrongResource = new URLSearchParams(query); wrongResource.set("resource","https://other.example/mcp");
+  assert.equal((await request("/oauth/authorize?"+wrongResource)).status,400);
+  assert.equal((await request("/oauth/authorize?"+query)).status,200);
+  const approved = await request("/oauth/authorize?"+query,{method:"POST",form:true,body:{password:options.adminPassword},redirect:"manual"});
+  assert.equal(approved.status,302);
+  const callback = new URL(approved.headers.get("location"));
+  assert.equal(callback.searchParams.get("state"),"state");
+  const payload = {grant_type:"authorization_code",client_id:client.client_id,code:callback.searchParams.get("code"),redirect_uri,code_verifier:verifier};
+  const exchange = body => request("/oauth/token",{method:"POST",form:true,body});
+  assert.equal((await exchange(payload)).status,400);
+  assert.equal((await exchange({...payload,client_secret:"wrong"})).status,400);
+  assert.equal((await exchange({...payload,client_secret:client.client_secret,resource:"https://evil.example/mcp"})).status,400);
+  assert.equal((await exchange({...payload,client_secret:client.client_secret,code_verifier:"x".repeat(43)})).status,400);
+  const exchanged = await exchange({...payload,client_secret:client.client_secret});
+  assert.equal(exchanged.status,200);
+  const tokens = await exchanged.json();
+  const claims = JSON.parse(Buffer.from(tokens.access_token.split(".")[1],"base64url"));
+  assert.equal(claims.aud,resource);
+  assert.equal(claims.scope,"mcp:read");
+  assert.equal((await exchange({...payload,client_secret:client.client_secret})).status,400);
+  const refresh = {grant_type:"refresh_token",client_id:client.client_id,refresh_token:tokens.refresh_token};
+  assert.equal((await exchange(refresh)).status,400);
+  const renewed = await exchange({...refresh,client_secret:client.client_secret});
+  assert.equal(renewed.status,200);
+  assert.equal((await renewed.json()).refresh_token,tokens.refresh_token);
+  const basicReg = await register("client_secret_basic",[redirect_uri]);
+  assert.equal(basicReg.status,201);
+  const basicClient = await basicReg.json();
+  const basicQuery = new URLSearchParams(query); basicQuery.set("client_id",basicClient.client_id);
+  const basicApproved = await request("/oauth/authorize?"+basicQuery,{method:"POST",form:true,body:{password:options.adminPassword},redirect:"manual"});
+  assert.equal(basicApproved.status,302);
+  const basicCode = new URL(basicApproved.headers.get("location")).searchParams.get("code");
+  const basicPayload = {grant_type:"authorization_code",code:basicCode,redirect_uri,code_verifier:verifier};
+  const basic = Buffer.from(basicClient.client_id+":"+basicClient.client_secret).toString("base64");
+  assert.equal((await request("/oauth/token",{method:"POST",form:true,basic,body:basicPayload})).status,200);
+  const legacy = await register("none",["https://chatgpt.com/connector_platform_oauth_redirect"]);
+  assert.equal(legacy.status,201);
+  const publicClient = await legacy.json();
+  assert.equal(publicClient.client_secret,undefined);
+  const legacyQuery = new URLSearchParams(query);
+  legacyQuery.set("client_id",publicClient.client_id);
+  legacyQuery.set("redirect_uri","https://chatgpt.com/connector_platform_oauth_redirect");
+  assert.equal((await request("/oauth/authorize?"+legacyQuery)).status,400);
+  legacyQuery.set("resource",resource);
+  assert.equal((await request("/oauth/authorize?"+legacyQuery)).status,200);
 });
