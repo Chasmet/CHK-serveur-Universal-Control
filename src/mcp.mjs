@@ -2,6 +2,7 @@ import { customApp, dynamicTools, scopedShared } from "./dynamic-tools.mjs";
 import { createHash } from "node:crypto";
 import { permissionView, connectorPermission } from "./autonomy.mjs";
 import { browserRoutes, browserTools } from "./browser-tools.mjs";
+import { waitForJob, validateWaitMs } from "./browser-wait.mjs";
 import { SERVER_VERSION } from "./version.mjs";
 import { lesfaitsTools } from "./lesfaits.mjs";
 import { subtitleTools } from "./subtitles.mjs";
@@ -28,7 +29,7 @@ const tools = [
   { name: "app_register", title: "Enregistrer application", description: "Enregistre une application avec capacités déclarées. Retourne une clé privée UNE SEULE FOIS; ne la publiez jamais.", inputSchema: { type: "object", required: ["name", "capabilities"], properties: { name: { type: "string" }, capabilities: { type: "array", items: { type: "object", required: ["name", "readOnly"], properties: { name: { type: "string" }, description: { type: "string" }, readOnly: { type: "boolean" } } } } } } },
   { name: "app_invite", title: "Invitation application", description: "Génère une invitation unique de 15 minutes pour qu’une nouvelle application s’enregistre sans donner le mot de passe principal.", inputSchema: { type: "object", properties: {} } },
   { name: "task_submit", title: "Envoyer une commande", description: "Envoie une action vers une application enregistrée. Les opérations ordinaires compatibles sont automatiques après consentement OAuth ou propriétaire ; les autres requièrent une approbation. queued n'est pas completed.", inputSchema: { type: "object", required: ["action"], properties: { app_id: { type: "string" }, action: { type: "string" }, args: { type: "object" }, request_id: { type: "string" } } } },
-  { name: "task_get", title: "Etat de tâche", description: "Lire le résultat réel ou l'état d'une tâche.", inputSchema: { type: "object", required: ["task_id"], properties: { task_id: { type: "string" } } }, readOnlyHint: true },
+  { name: "task_get", title: "Etat de tâche", description: "Lire le résultat réel ou l'état d'une tâche.", inputSchema: { type: "object", required: ["task_id"], properties: { task_id: { type: "string" }, wait_ms: {type:"integer",minimum:0,maximum:10000,description:"Attente facultative du résultat, sans relancer la tâche."} } }, readOnlyHint: true },
   { name: "task_cancel", title: "Annuler commande", description: "Annule une tâche encore non exécutée.", inputSchema: { type: "object", properties: { task_id: { type: "string" }, workflow_id:{type:"string"}, app_id:{type:"string"} },anyOf:[{required:["task_id"]},{required:["workflow_id"]}] } },
   { name: "ai_chat", title: "Assistant Qwen open source", description: "Pose une question au modèle local via Ollama et orchestre des outils disponibles. Modèle externe optionnel.", inputSchema: { type: "object", required: ["message"], properties: { message: { type: "string" } } } },
   { name: "crypto_capture", title: "Voir CHK Crypto", description: "Demande une capture JPEG de CHK Crypto, exclusivement si l'utilisateur a activé Accessibilité et vision. Retourne un task_id à suivre.", inputSchema: { type: "object", properties: {} }, readOnlyHint: true },
@@ -135,9 +136,10 @@ export function createMCP(config, store, security, ai, legacyCall, approveTask, 
           const {items,...meta}=store.page(rows,a); output={activity:items,...meta};
         }
         else if (browserRoutes[name]) {
-          const app = pickBrowser(); const {app_id,request_id,...input}=a; const args={...input,...browserRoutes[name].fixed};
+          const app = pickBrowser(); const {app_id,request_id,wait_ms,...input}=a; const timeout=validateWaitMs(wait_ms); const args={...input,...browserRoutes[name].fixed};
           if(browserRoutes[name].action.startsWith("workflow_")) args.id=workflowId(args.id);
           output=await store.submit({app_id:app.id,action:browserRoutes[name].action,args,request_id,...context});
+          output=await waitForJob(store,output,timeout);
         }
         else if (name === "connector_identity") output = identity;
         else if(name==="connector_bind_app"){
@@ -165,7 +167,7 @@ export function createMCP(config, store, security, ai, legacyCall, approveTask, 
         }
         else if (name === "crypto_result") {
           const job = store.getJob(a.task_id);
-          output = canReadJob(job) ? job : { error: "task_not_found" };
+          output = canReadJob(job) ? await waitForJob(store,job,validateWaitMs(a.wait_ms)) : { error: "task_not_found" };
         }
         else if (name === "server_status") output = { service: "CHK Universal Control", status: "running", apps: allowedApps === null ? Object.keys(store.state.apps).length + Number(Boolean(config.legacyUrl)) : allowedApps.length,
           connectors: Object.keys(store.state.connectors).length, oauth_clients: Object.keys(store.state.clients).length, registry_limit: null, ai_configured: Boolean(config.ollamaUrl), legacy_configured: Boolean(config.legacyUrl), version: SERVER_VERSION, browser_protocol: 2, browser_connected: Boolean(browserApp()?.online) };
@@ -239,7 +241,7 @@ export function createMCP(config, store, security, ai, legacyCall, approveTask, 
             structuredContent: safe,
             isError: false
           };
-        } else result = name === "task_get" ? browserResult(output, store) : textResult(output);
+        } else result = (name === "task_get" || browserRoutes[name]) ? browserResult(output, store) : textResult(output);
       } else return security.json(res, 200, { jsonrpc: "2.0", id: rpc.id, error: { code: -32601, message: "Method not found" } });
       return security.json(res, 200, { jsonrpc: "2.0", id: rpc.id, result });
     } catch (err) {
