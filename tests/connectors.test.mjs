@@ -304,3 +304,32 @@ test("maintenance metrics are private and reflect active tasks",async t=>{
  const a=await oauth(ctx,"ChatGPT");assert.equal((await ctx.req("/api/maintenance",{token:a.access_token})).status,403);
  assert.equal((await ctx.req("/api/maintenance")).status,401);
 });
+
+test('Local 3 MCP distinguishes phone offline, reconnecting and reachable without replaying queued work', async t => {
+ const ctx = await setup(t);
+ const app = await ctx.store.registerApp({
+   name: 'CHK Agent Browser Android · Local 3',
+   capabilities: [{ name: 'browser_inspect', readOnly: true }]
+ });
+ const client = await oauth(ctx, 'ChatGPT Browser');
+ await ctx.req('/api/connectors/' + client.connector_id, {
+   token: ctx.owner, method: 'PUT', body: { name: 'Browser', app_ids: [app.id] }
+ });
+ const rpc = async (name, args) => (await ctx.rpc(client.access_token, name, args)).body.result.structuredContent;
+ const job = await rpc('task_submit', { action: 'browser_inspect', request_id: 'connection-test' });
+ assert.equal(job.state, 'queued');
+ assert.equal(job.android_connection.state, 'offline');
+ assert.equal(job.delivery.state, 'waiting_for_reconnect');
+ await ctx.store.change(s => { s.apps[app.id].last_seen = Date.now() - 30000; });
+ assert.equal((await rpc('task_get', { task_id: job.id })).android_connection.state, 'reconnecting');
+ assert.equal((await rpc('apps_list')).apps[0].android_connection.state, 'reconnecting');
+ const polled = await ctx.req('/api/agent/' + app.id + '/poll', { token: app.secret });
+ assert.equal(polled.status, 200);
+ assert.equal((await polled.json()).task.id, job.id);
+ const leased = await rpc('task_get', { task_id: job.id });
+ assert.equal(leased.android_connection.state, 'reachable');
+ assert.equal(leased.state, 'leased');
+ assert.equal(leased.delivery, undefined);
+ assert.equal((await rpc('task_submit', { action: 'browser_inspect', request_id: 'connection-test' })).id, job.id);
+ assert.equal(await ctx.store.poll(app.id), null);
+});
