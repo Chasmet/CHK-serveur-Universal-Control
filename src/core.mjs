@@ -19,6 +19,20 @@ const browserName = "CHK Agent Browser Android · Local 3";
 const jobStates = new Set(["pending_approval", "queued", "leased", "completed", "failed", "unknown", "cancelled"]);
 const MAX_RESULT = 350000;
 
+// A heartbeat is evidence of recent contact, not of a command's execution.
+function browserConnection(app, checkedAt = now()) {
+  if (app?.name !== browserName) return null;
+  const seen = Number.isFinite(app.last_seen) && app.last_seen > 0 ? app.last_seen : null;
+  const age = seen === null ? null : Math.max(0, checkedAt - seen);
+  const state = age === null || age >= 90000 ? "offline" : age >= 20000 ? "reconnecting" : "reachable";
+  return {
+    state, last_seen: seen, age_ms: age,
+    message: state === "reachable" ? "Android joignable" : state === "reconnecting" ?
+      "En attente de reconnexion : plus de contact récent" : "Android hors ligne : aucun contact récent"
+  };
+}
+
+
 export class Store {
   constructor(file) {
     this.file = file;
@@ -69,7 +83,8 @@ export class Store {
     const apps = Object.values(this.state.apps).map(app => ({
       id: app.id, name: app.name, diagnostic: app.diagnostic, capabilities: app.capabilities, registered_at: app.registered_at,
       last_seen: app.last_seen, online: app.system ? null : Boolean(app.last_seen && now() - app.last_seen < 90000),
-      connection: app.system ? "first_party_local" : "worker"
+      connection: app.system ? "first_party_local" : "worker",
+      ...(app.name === browserName ? { android_connection: browserConnection(app) } : {})
     }));
     if (legacy) apps.push({ id: "chk-legacy", name: "CHK Agent Browser (MCP existant)", capabilities: [{ name: "android_command", readOnly: false }], online: null, connection: "legacy" });
     return apps;
@@ -290,7 +305,13 @@ export class Store {
   }
   publicJob(job) {
     if (!job || !jobStates.has(job.state)) return null;
-    return { id: job.id, app_id: job.app_id, connector_id: job.connector_id || null, action: job.action, args: job.args, state: job.state, created_at: job.created_at, updated_at: job.updated_at, result: job.result, authorization: job.authorization || "per_task", request_id: job.request_id };
+    const connection = browserConnection(this.state.apps[job.app_id]);
+    const delivery = connection && job.state === "queued" ? {
+      state: connection.state === "reachable" ? "waiting_for_android" : "waiting_for_reconnect",
+      message: connection.state === "reachable" ? "Commande en attente de réception par Android." :
+        "Commande non reçue. Ouvrir CHK Browser ou rétablir sa connexion ; ne pas la soumettre une seconde fois."
+    } : null;
+    return { ...(connection ? { android_connection: connection } : {}), ...(delivery ? { delivery } : {}), id: job.id, app_id: job.app_id, connector_id: job.connector_id || null, action: job.action, args: job.args, state: job.state, created_at: job.created_at, updated_at: job.updated_at, result: job.result, authorization: job.authorization || "per_task", request_id: job.request_id };
   }
   getJob(id) { return this.publicJob(this.state.jobs[id]); }
   listJobs() { return Object.values(this.state.jobs).sort((a,b) => b.created_at-a.created_at).slice(0,100).map(job => this.publicJob(job)); }
