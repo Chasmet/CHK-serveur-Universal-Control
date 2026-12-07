@@ -11,8 +11,8 @@ import { asReadOnly as cryptoMarketTools } from "./crypto-markets.mjs";
 import { marketTools as advancedMarketTools } from "./crypto-market.mjs";
 import { monitorTools } from "./crypto-monitor.mjs";
 
-function browserWaitMs(input) {
-  if (input === undefined) return 0;
+function browserWaitMs(input, defaultMs = 0) {
+  if (input === undefined) return defaultMs;
   if (!Number.isInteger(input) || input < 0 || input > browserWait.maximum) throw Error("invalid_wait_ms");
   return input;
 }
@@ -143,10 +143,13 @@ export function createMCP(config, store, security, ai, legacyCall, approveTask, 
         }
         else if (browserRoutes[name]) {
           const app = pickBrowser(); const {app_id,request_id,wait_ms,...input}=a;
-          waitMs = browserWaitMs(wait_ms);
+          const wait = browserRoutes[name].wait;
+          waitMs = browserWaitMs(wait_ms, wait?.default);
           const args={...input,...browserRoutes[name].fixed};
           if(browserRoutes[name].action.startsWith("workflow_")) args.id=workflowId(args.id);
           output=await store.submit({app_id:app.id,action:browserRoutes[name].action,args,request_id,...context});
+          if (wait && (output.android_connection?.state !== "reachable" || output.state === "pending_approval"))
+            waitMs = 0;
         }
         else if (name === "connector_identity") output = identity;
         else if(name==="connector_bind_app"){

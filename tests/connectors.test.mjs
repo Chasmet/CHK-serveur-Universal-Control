@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { randomBytes, createHash } from 'node:crypto';
@@ -399,4 +399,103 @@ test('Local 3 waits do not lease after disconnect or expose results after connec
  await ctx.store.result(app.id, job.id, { ok: true, message: 'only authorized readers' });
  assert.equal((await pending).error, 'task_not_found');
  assert.equal(ctx.store.waiters.size, 0);
+});
+
+test('direct Local 3 clicks and fills return the device result by default, without replay', async t => {
+ const ctx = await setup(t);
+ const app = await ctx.store.registerApp({ name: 'CHK Agent Browser Android · Local 3', capabilities: [
+   { name: 'browser_click', readOnly: false }, { name: 'browser_fill_fields', readOnly: false },
+   { name: 'browser_inspect', readOnly: true }] });
+ const client = await oauth(ctx, 'Direct Local 3 result');
+ const rpc = async (name, args = {}) => (await ctx.rpc(client.access_token, name, { app_id: app.id, ...args })).body.result.structuredContent;
+ const tools = (await ctx.rpc(client.access_token, '', {}, 'tools/list')).body.result.tools;
+ const waitSchema = name => tools.find(tool => tool.name === name).inputSchema.properties.wait_ms;
+ assert.equal(waitSchema('browser_click').default, 4500);
+ assert.equal(waitSchema('browser_fill_fields').default, 4500);
+ assert.equal(waitSchema('browser_inspect').default, 0);
+ const waiter = t.mock.method(ctx.store, 'waitForJob');
+ await ctx.store.poll(app.id);
+ const approval = await rpc('browser_click', { selector: '#a', request_id: 'approval' });
+ assert.equal(approval.state, 'pending_approval');
+ await ctx.req('/api/agent/' + app.id + '/permissions', { method: 'PUT', token: app.secret, body: { enabled: true } });
+ await rpc('permissions_grant');
+ const clickArgs = { selector: '#b', expected_selector: '#saved' };
+ for (const age of [35000, 100000]) {
+   await ctx.store.change(state => { state.apps[app.id].last_seen = Date.now() - age; });
+   const job = await rpc('browser_click', { ...clickArgs, request_id: 'away-' + age });
+   assert.equal(job.state, 'queued');
+   assert.equal(job.delivery.state, 'waiting_for_reconnect');
+   await ctx.store.cancel(job.id);
+ }
+ await ctx.store.poll(app.id);
+ for (const [name, args] of [['browser_click', { ...clickArgs, wait_ms: 0 }], ['browser_inspect', {}],
+     ['task_submit', { action: 'browser_click', args: clickArgs }]]) {
+   const job = await rpc(name, args);
+   assert.equal(job.state, 'queued');
+   await ctx.store.cancel(job.id);
+ }
+ assert.equal(waiter.mock.callCount(), 0);
+ for (const [action, args] of [['browser_click', clickArgs],
+     ['browser_fill_fields', { expected_host: 'example.com', fields: [{ selector: '#radio', kind: 'check', value: true }] }]]) {
+   const request = { ...args, request_id: 'once-' + action };
+   const pending = rpc(action, request);
+   await t.waitFor(() => assert.equal(ctx.store.waiters.size, 1), { interval: 2 });
+   const task = await ctx.store.poll(app.id);
+   assert.equal(task.action, action);
+   assert.deepEqual(task.args, args);
+   const proof = { ok: true, message: 'verified by the test device' };
+   await ctx.store.result(app.id, task.id, proof);
+   const response = await pending;
+   assert.equal(response.state, 'completed');
+   assert.equal(response.id, task.id);
+   assert.deepEqual(response.result, proof);
+   const retried = await rpc(action, request);
+   assert.equal(retried.id, response.id);
+   assert.equal(retried.state, response.state);
+   assert.deepEqual(retried.result, response.result);
+   assert.deepEqual(Object.keys(retried).sort(), Object.keys(response).sort());
+   assert.equal(await ctx.store.poll(app.id), null);
+ }
+});
+
+test('idle Local 3 heartbeat persists freshness without replacing the job snapshot', async t => {
+ const {store,config} = await setup(t);
+ const app = await store.registerApp({name:'CHK Agent Browser Android · Local 3',
+   capabilities:[{name:'browser_inspect',readOnly:true},{name:'browser_click',readOnly:false}]});
+ const fileState = async () => (await stat(config.file,{bigint:true})).ino;
+ const before = await fileState();
+ assert.equal(await store.poll(app.id),null);
+ assert.equal(await fileState(),before);
+ const seen = store.state.apps[app.id].last_seen;
+ assert.ok(seen > 0);
+ assert.equal(JSON.parse(await readFile(config.file,'utf8')).apps[app.id].last_seen,null);
+ assert.equal((await new Store(config.file).init()).state.apps[app.id].last_seen,seen);
+ // A read-only task and both its lease and acknowledgement continue to use the durable queue.
+ const job = await store.submit({app_id:app.id,action:'browser_inspect'});
+ assert.equal((await store.poll(app.id)).id,job.id);
+ const snapshot = async () => JSON.parse(await readFile(config.file,'utf8'));
+ assert.equal((await snapshot()).jobs[job.id].state,'leased');
+ await store.result(app.id,job.id,{ok:true,message:'confirmed'});
+ assert.equal((await snapshot()).jobs[job.id].state,'completed');
+ // Revoke consent before the next delivery. An otherwise empty poll must persist this transition.
+ await store.change(s => {s.apps[app.id].autonomy = {enabled:true};});
+ const restricted = await store.submit({app_id:app.id,action:'browser_click'});
+ assert.equal(restricted.state,'queued');
+ await store.change(s => {s.apps[app.id].autonomy.enabled=false;});
+ assert.equal(await store.poll(app.id),null);
+ assert.equal((await snapshot()).jobs[restricted.id].state,'pending_approval');
+ // Losing the optional presence file cannot prevent recovery of a durable task.
+ await writeFile(store.heartbeatFile,'unreadable JSON');
+ const recovered = await new Store(config.file).init();
+ assert.equal(recovered.getJob(restricted.id).state,'pending_approval');
+ assert.equal(recovered.getJob(job.id).state,'completed');
+});
+
+test('idle polls of multiple Local 3 installations recover independent last-seen times', async t => {
+ const {store,config} = await setup(t);
+ const create = () => store.registerApp({name:'CHK Agent Browser Android · Local 3',capabilities:[]});
+ const a = await create(), b = await create();
+ await Promise.all([store.poll(a.id),store.poll(b.id)]);
+ const restored = await new Store(config.file).init();
+ for(const app of [a,b]) assert.equal(restored.state.apps[app.id].last_seen,store.state.apps[app.id].last_seen);
 });

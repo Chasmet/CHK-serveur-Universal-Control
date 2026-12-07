@@ -18,6 +18,15 @@ const browserCapabilities = JSON.parse(readFileSync(new URL("./browser-capabilit
 const browserName = "CHK Agent Browser Android · Local 3";
 const jobStates = new Set(["pending_approval", "queued", "leased", "completed", "failed", "unknown", "cancelled"]);
 const MAX_RESULT = 350000;
+const heartbeatOnly = Symbol("browser heartbeat");
+const noChange = Symbol("no change");
+
+async function writeSnapshot(file, value) {
+  await mkdir(dirname(file), { recursive: true, mode: 0o700 });
+  const temp = file + "." + uid() + ".tmp";
+  await writeFile(temp, JSON.stringify(value, null, 2), { mode: 0o600 });
+  await rename(temp, file);
+}
 
 // A heartbeat is evidence of recent contact, not of a command's execution.
 function browserConnection(app, checkedAt = now()) {
@@ -36,6 +45,7 @@ function browserConnection(app, checkedAt = now()) {
 export class Store {
   constructor(file) {
     this.file = file;
+    this.heartbeatFile = file + ".browser-heartbeats.json";
     this.state = { apps: {}, jobs: {}, clients: {}, connectors: {}, codes: {}, refresh: {}, invites: {}, version: 1 };
     this.lock = Promise.resolve();
     this.waiters = new Set();
@@ -44,6 +54,16 @@ export class Store {
     try {
       const parsed = JSON.parse(await readFile(this.file, "utf8"));
       this.state = { ...this.state, ...parsed };
+      // The queue snapshot remains authoritative. The optional presence file
+      // holds newer timestamps from idle polls since its last durable change.
+      let seen = {};
+      try { seen = JSON.parse(await readFile(this.heartbeatFile, "utf8")); }
+      catch (err) { if (err.code !== "ENOENT" && !(err instanceof SyntaxError)) throw err; }
+      for (const app of Object.values(this.state.apps)) {
+        const timestamp = seen?.[app.id];
+        if (app.name === browserName && Number.isSafeInteger(timestamp) && timestamp > (app.last_seen || 0))
+          app.last_seen = timestamp;
+      }
       // Never execute an action again after a process crash with an uncertain outcome.
       for (const job of Object.values(this.state.jobs)) {
         if (job.state === "leased") job.state = "unknown";
@@ -71,10 +91,16 @@ export class Store {
   async change(fn) {
     const operation = this.lock.then(async () => {
       const result = fn(this.state);
-      await mkdir(dirname(this.file), { recursive: true, mode: 0o700 });
-      const temp = this.file + "." + uid() + ".tmp";
-      await writeFile(temp, JSON.stringify(this.state, null, 2), { mode: 0o600 });
-      await rename(temp, this.file);
+      if (result === noChange) return;
+      if (result === heartbeatOnly) {
+        const seen = {};
+        for (const app of Object.values(this.state.apps)) {
+          if (app.name === browserName) seen[app.id] = app.last_seen;
+        }
+        await writeSnapshot(this.heartbeatFile, seen);
+        return;
+      }
+      await writeSnapshot(this.file, this.state);
       for (const check of this.waiters) check();
       return result;
     });
@@ -374,14 +400,15 @@ export class Store {
   async leaseNext(appId, signal) {
     let result = null;
     await this.change(s => {
-      if (signal?.aborted) return;
+      if (signal?.aborted) return noChange;
       const app = s.apps[appId];
       if (!app || app.system) throw Error("unknown_app");
       app.last_seen = now();
+      let awaitingApproval = false;
       const job = Object.values(s.jobs).find(j => {
         if (j.app_id !== appId || j.state !== "queued") return false;
         if (j.authorization === "persistent" && !permitted(s, app, j.action, j.connector_id)) {
-          j.state = "pending_approval"; j.updated_at = now(); return false;
+          j.state = "pending_approval"; j.updated_at = now(); awaitingApproval = true; return false;
         }
         return true;
       });
@@ -390,7 +417,7 @@ export class Store {
         job.attempts += 1;
         job.updated_at = now();
         result = { id: job.id, action: job.action, args: job.args };
-      }
+      } else if (!awaitingApproval && app.name === browserName) return heartbeatOnly;
     });
     return result;
   }
