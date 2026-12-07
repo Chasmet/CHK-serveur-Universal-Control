@@ -38,6 +38,7 @@ export class Store {
     this.file = file;
     this.state = { apps: {}, jobs: {}, clients: {}, connectors: {}, codes: {}, refresh: {}, invites: {}, version: 1 };
     this.lock = Promise.resolve();
+    this.waiters = new Set();
   }
   async init() {
     try {
@@ -74,10 +75,37 @@ export class Store {
       const temp = this.file + "." + uid() + ".tmp";
       await writeFile(temp, JSON.stringify(this.state, null, 2), { mode: 0o600 });
       await rename(temp, this.file);
+      for (const check of this.waiters) check();
       return result;
     });
     this.lock = operation.catch(() => {});
     return operation;
+  }
+  // Subscribe and check in the same turn: a commit between the first read and
+  // registration must not leave a ready client asleep until its deadline.
+  waitUntil(ready, timeoutMs, signal) {
+    if (signal?.aborted || timeoutMs === 0) return Promise.resolve(false);
+    if (ready()) return Promise.resolve(true);
+    return new Promise(resolve => {
+      const finish = value => {
+        clearTimeout(timer);
+        this.waiters.delete(check);
+        signal?.removeEventListener("abort", cancel);
+        resolve(value);
+      };
+      const cancel = () => finish(false);
+      const check = () => { if (ready()) finish(true); };
+      const timer = setTimeout(cancel, timeoutMs);
+      this.waiters.add(check);
+      signal?.addEventListener("abort", cancel, { once: true });
+    });
+  }
+  async waitForJob(id, timeoutMs) {
+    await this.waitUntil(() => {
+      const state = this.state.jobs[id]?.state;
+      return state !== "queued" && state !== "leased";
+    }, timeoutMs);
+    return this.getJob(id);
   }
   listApps(legacy = false) {
     const apps = Object.values(this.state.apps).map(app => ({
@@ -335,9 +363,18 @@ export class Store {
     });
     return this.publicJob(job);
   }
-  async poll(appId) {
+  async poll(appId, waitMs = 0, signal) {
+    const task = await this.leaseNext(appId, signal);
+    if (task || !waitMs) return task;
+    const ready = await this.waitUntil(() => Object.values(this.state.jobs)
+      .some(job => job.app_id === appId && job.state === "queued"), waitMs, signal);
+    // Concurrent pollers always contend through the original serialized lease.
+    return ready ? this.leaseNext(appId, signal) : null;
+  }
+  async leaseNext(appId, signal) {
     let result = null;
     await this.change(s => {
+      if (signal?.aborted) return;
       const app = s.apps[appId];
       if (!app || app.system) throw Error("unknown_app");
       app.last_seen = now();

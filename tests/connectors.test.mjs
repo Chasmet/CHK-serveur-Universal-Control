@@ -333,3 +333,70 @@ test('Local 3 MCP distinguishes phone offline, reconnecting and reachable withou
  assert.equal((await rpc('task_submit', { action: 'browser_inspect', request_id: 'connection-test' })).id, job.id);
  assert.equal(await ctx.store.poll(app.id), null);
 });
+
+test('Local 3 delivers a verified result in one MCP call; old and timed out requests keep their task id', async t => {
+ const ctx = await setup(t);
+ const app = await ctx.store.registerApp({ name: 'CHK Agent Browser Android · Local 3',
+   capabilities: [{ name: 'browser_inspect', readOnly: true }, { name: 'browser_click', readOnly: false }] });
+ const endpoint = '/api/agent/' + app.id;
+ const rpc = async (name, args) => (await ctx.rpc(ctx.owner, name, { app_id: app.id, ...args })).body.result;
+ const poll = async (query = '') => (await ctx.req(endpoint + '/poll' + query, { token: app.secret })).json();
+ assert.deepEqual(await poll(), { task: null });
+ const waitingPhone = poll('?wait_ms=5500');
+ await t.waitFor(() => assert.equal(ctx.store.waiters.size, 1), { interval: 2 });
+ const pending = rpc('browser_inspect', { wait_ms: 8000, request_id: 'inspect-once' });
+ const delivered = await waitingPhone;
+ assert.equal(delivered.wait_supported, true);
+ assert.deepEqual(delivered.task.args, {});
+ assert.equal(delivered.task.action, 'browser_inspect');
+ const payload = { ok: true, message: 'verified by Android' };
+ await ctx.req(endpoint + '/result', { token: app.secret, body: { task_id: delivered.task.id, result: payload } });
+ const finished = (await pending).structuredContent;
+ assert.equal(finished.state, 'completed');
+ assert.equal(finished.id, delivered.task.id);
+ assert.deepEqual(finished.result, payload);
+ assert.equal((await rpc('task_submit', { wait_ms: 5, action: 'browser_inspect', request_id: 'inspect-once' })).structuredContent.id, finished.id);
+ assert.deepEqual(await poll(), { task: null });
+ const invalid = (await rpc('browser_inspect', { wait_ms: -1 })).structuredContent;
+ assert.equal(invalid.error, 'invalid_wait_ms');
+ const expired = (await rpc('browser_inspect', { wait_ms: 5, request_id: 'slow-reply' })).structuredContent;
+ assert.equal(expired.state, 'queued');
+ assert.equal((await poll()).task.id, expired.id);
+ const retrieval = rpc('task_get', { task_id: expired.id, wait_ms: 1000 });
+ const failedPayload = { ok: false, message: 'control no longer available' };
+ await ctx.req(endpoint + '/result', { token: app.secret, body: { task_id: expired.id, result: failedPayload } });
+ assert.equal((await retrieval).isError, true);
+ assert.deepEqual((await rpc('task_get', { task_id: expired.id })).structuredContent.result, failedPayload);
+ const approval = (await rpc('browser_click', { wait_ms: 8000, selector: '#go' })).structuredContent;
+ assert.equal(approval.state, 'pending_approval');
+ const first = poll('?wait_ms=5500'), other = poll('?wait_ms=5500');
+ await t.waitFor(() => assert.equal(ctx.store.waiters.size, 2), { interval: 2 });
+ await ctx.store.approve(approval.id);
+ const jobs = (await Promise.all([first, other])).map(reply => reply.task).filter(Boolean);
+ assert.deepEqual(jobs.map(job => job.id), [approval.id]);
+ assert.equal((await poll('?wait_ms=5')).task, null);
+ assert.equal(ctx.store.waiters.size, 0);
+});
+
+test('Local 3 waits do not lease after disconnect or expose results after connector access changes', async t => {
+ const ctx = await setup(t);
+ const app = await ctx.store.registerApp({ name: 'CHK Agent Browser Android · Local 3',
+   capabilities: [{ name: 'browser_inspect', readOnly: true }] });
+ const lost = new AbortController();
+ const stopped = ctx.store.poll(app.id, 5500, lost.signal);
+ await t.waitFor(() => assert.equal(ctx.store.waiters.size, 1), { interval: 2 });
+ lost.abort();
+ assert.equal(await stopped, null);
+ const client = await oauth(ctx, 'Local 3 latency test');
+ const viewer = await oauth(ctx, 'Another connector');
+ const rpc = async (token, name, args) => (await ctx.rpc(token, name, args)).body.result.structuredContent;
+ const job = await rpc(client.access_token, 'browser_inspect', { app_id: app.id });
+ assert.equal((await rpc(viewer.access_token, 'task_get', { task_id: job.id, wait_ms: 8000 })).error, 'task_not_found');
+ const pending = rpc(client.access_token, 'task_get', { task_id: job.id, wait_ms: 8000 });
+ await t.waitFor(() => assert.equal(ctx.store.waiters.size, 1), { interval: 2 });
+ await ctx.store.configureConnector(client.connector_id, { app_ids: [] });
+ assert.equal((await ctx.store.poll(app.id)).id, job.id);
+ await ctx.store.result(app.id, job.id, { ok: true, message: 'only authorized readers' });
+ assert.equal((await pending).error, 'task_not_found');
+ assert.equal(ctx.store.waiters.size, 0);
+});

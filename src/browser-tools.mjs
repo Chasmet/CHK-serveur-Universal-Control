@@ -1,4 +1,6 @@
 const field = type => ({ type });
+export const browserWait = { type: 'integer', minimum: 0, maximum: 8000,
+  description: 'Local 3 : attendre le résultat Android dans cet appel (millisecondes). Par défaut 0. Si le délai expire, garder le même id et poursuivre via task_get.' };
 export const browserRoutes = {
   agent_control_status: {action:'desktop',write:true,fixed:{tool:'control',operation:'status'},description:'État réel du moteur souris, clavier et vision CHK Android.',properties:{}},
   agent_observe: {action:'desktop',write:true,fixed:{tool:'control',operation:'observe'},description:'Observer une interface CHK web ou native. Retourne observation_id, contrôles, coordonnées et capture facultative autorisée. Ne pilote pas le bureau Windows.',properties:{target:{type:'string',enum:['web','native']},tab_id:field('string'),capture:field('boolean')}},
@@ -21,4 +23,4 @@ export const browserRoutes = {
   task_resume: { action:'workflow_resume',write:true,description:'Reprend le workflow Android id depuis ses points de contrôle. Une action à résultat incertain est vérifiée avant toute nouvelle exécution.',properties:{id:field('string'),retry_failed:field('boolean'),retry_uncertain:field('boolean')} }
 };
 export const browserTools = Object.entries(browserRoutes).map(([name,r]) => ({name,title:name,description:r.description,
-  inputSchema:{type:'object',properties:{app_id:field('string'),request_id:field('string'),...r.properties}},readOnlyHint:!r.write}));
+  inputSchema:{type:'object',properties:{app_id:field('string'),request_id:field('string'),wait_ms:browserWait,...r.properties}},readOnlyHint:!r.write}));
