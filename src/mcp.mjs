@@ -1,7 +1,7 @@
 import { customApp, dynamicTools, scopedShared } from "./dynamic-tools.mjs";
 import { createHash } from "node:crypto";
 import { permissionView, connectorPermission } from "./autonomy.mjs";
-import { browserRoutes, browserTools } from "./browser-tools.mjs";
+import { browserRoutes, browserTools, browserWait } from "./browser-tools.mjs";
 import { SERVER_VERSION } from "./version.mjs";
 import { lesfaitsTools } from "./lesfaits.mjs";
 import { subtitleTools } from "./subtitles.mjs";
@@ -10,6 +10,12 @@ import { cryptoDeviceTools } from "./crypto-device-tools.mjs";
 import { asReadOnly as cryptoMarketTools } from "./crypto-markets.mjs";
 import { marketTools as advancedMarketTools } from "./crypto-market.mjs";
 import { monitorTools } from "./crypto-monitor.mjs";
+
+function browserWaitMs(input) {
+  if (input === undefined) return 0;
+  if (!Number.isInteger(input) || input < 0 || input > browserWait.maximum) throw Error("invalid_wait_ms");
+  return input;
+}
 
 const pagination = { offset: {type:"integer",minimum:0}, limit:{type:"integer",minimum:1,maximum:100}, query:{type:"string"}, include_capabilities:{type:"boolean"} };
 const tools = [
@@ -27,8 +33,8 @@ const tools = [
   { name: "apps_list", title: "Applications connectees", description: "Lister les applications autorisées et leurs capacités, par pages de 25 (maximum 100). Utiliser next_offset pour continuer ou query pour chercher un identifiant/nom.", inputSchema: { type: "object", properties: pagination }, readOnlyHint: true },
   { name: "app_register", title: "Enregistrer application", description: "Enregistre une application avec capacités déclarées. Retourne une clé privée UNE SEULE FOIS; ne la publiez jamais.", inputSchema: { type: "object", required: ["name", "capabilities"], properties: { name: { type: "string" }, capabilities: { type: "array", items: { type: "object", required: ["name", "readOnly"], properties: { name: { type: "string" }, description: { type: "string" }, readOnly: { type: "boolean" } } } } } } },
   { name: "app_invite", title: "Invitation application", description: "Génère une invitation unique de 15 minutes pour qu’une nouvelle application s’enregistre sans donner le mot de passe principal.", inputSchema: { type: "object", properties: {} } },
-  { name: "task_submit", title: "Envoyer une commande", description: "Envoie une action vers une application enregistrée. Les opérations ordinaires compatibles sont automatiques après consentement OAuth ou propriétaire ; les autres requièrent une approbation. Pour CHK Browser, android_connection signale le dernier contact et delivery indique si la commande attend Android ou sa reconnexion. Ne pas resoumettre une commande en file.", inputSchema: { type: "object", required: ["action"], properties: { app_id: { type: "string" }, action: { type: "string" }, args: { type: "object" }, request_id: { type: "string" } } } },
-  { name: "task_get", title: "Etat de tâche", description: "Lire le résultat réel ou l’état d’une tâche, ainsi que l’état de connexion Android ; queued et leased ne confirment pas son exécution.", inputSchema: { type: "object", required: ["task_id"], properties: { task_id: { type: "string" } } }, readOnlyHint: true },
+  { name: "task_submit", title: "Envoyer une commande", description: "Envoie une action vers une application enregistrée. Les opérations ordinaires compatibles sont automatiques après consentement OAuth ou propriétaire ; les autres requièrent une approbation. Pour CHK Browser, android_connection signale le dernier contact et delivery indique si la commande attend Android ou sa reconnexion. Ne pas resoumettre une commande en file.", inputSchema: { type: "object", required: ["action"], properties: { wait_ms: browserWait, app_id: { type: "string" }, action: { type: "string" }, args: { type: "object" }, request_id: { type: "string" } } } },
+  { name: "task_get", title: "Etat de tâche", description: "Lire le résultat réel ou l’état d’une tâche, ainsi que l’état de connexion Android ; queued et leased ne confirment pas son exécution.", inputSchema: { type: "object", required: ["task_id"], properties: { task_id: { type: "string" }, wait_ms: browserWait } }, readOnlyHint: true },
   { name: "task_cancel", title: "Annuler commande", description: "Annule une tâche encore non exécutée.", inputSchema: { type: "object", properties: { task_id: { type: "string" }, workflow_id:{type:"string"}, app_id:{type:"string"} },anyOf:[{required:["task_id"]},{required:["workflow_id"]}] } },
   { name: "ai_chat", title: "Assistant Qwen open source", description: "Pose une question au modèle local via Ollama et orchestre des outils disponibles. Modèle externe optionnel.", inputSchema: { type: "object", required: ["message"], properties: { message: { type: "string" } } } },
   { name: "crypto_capture", title: "Voir CHK Crypto", description: "Demande une capture JPEG de CHK Crypto, exclusivement si l'utilisateur a activé Accessibilité et vision. Retourne un task_id à suivre.", inputSchema: { type: "object", properties: {} }, readOnlyHint: true },
@@ -88,8 +94,8 @@ export function createMCP(config, store, security, ai, legacyCall, approveTask, 
     const dynamicByName = new Map(entries.map(e=>[e.tool.name,e]));
     const generic = new Set([...Object.keys(browserRoutes),...lesfaitsNames,"connector_bind_app","permissions_list","permissions_grant","permissions_revoke","activity_list","connector_identity","apps_list","server_status","task_submit","task_get","task_cancel"]);
     const canUseApp = id => allowedApps === null || allowedApps.includes(id);
-    const canReadJob = job => job && canUseApp(job.app_id)
-      && (!identity?.connector_id || !job.connector_id || job.connector_id === identity.connector_id);
+    const canReadJob = (job, viewer = identity) => job && (!viewer?.app_ids || viewer.app_ids.includes(job.app_id))
+      && (!viewer?.connector_id || !job.connector_id || job.connector_id === viewer.connector_id);
     let result;
     try {
       if (rpc.method === "initialize") {
@@ -109,6 +115,7 @@ export function createMCP(config, store, security, ai, legacyCall, approveTask, 
         const actor = identity?.connector_id ? "mcp:" + identity.connector_id : "mcp";
         const context = { source: actor, connector_id: identity?.connector_id || null };
         let output;
+        let waitMs = 0;
         const browserApp = () => store.listApps(false)
           .filter(v => v.name === "CHK Agent Browser Android · Local 3" && canUseApp(v.id))
           .sort((a,b) => Number(b.online) - Number(a.online) || Number(b.registered_at) - Number(a.registered_at))[0];
@@ -131,11 +138,13 @@ export function createMCP(config, store, security, ai, legacyCall, approveTask, 
         else if (name === "permissions_grant" || name === "permissions_revoke")
           output = await connectorPermission(store, identity?.connector_id, pickBrowser().id, {enabled:name === "permissions_grant",actions:a.actions,resume_pending:a.resume_pending});
         else if (name === "activity_list") {
-          const rows = Object.values(store.state.jobs).reverse().filter(canReadJob).map(job=>({id:job.id,name:job.action,app_id:job.app_id,connector_id:job.connector_id,state:job.state,authorization:job.authorization,created_at:job.created_at,updated_at:job.updated_at}));
+          const rows = Object.values(store.state.jobs).reverse().filter(job => canReadJob(job)).map(job=>({id:job.id,name:job.action,app_id:job.app_id,connector_id:job.connector_id,state:job.state,authorization:job.authorization,created_at:job.created_at,updated_at:job.updated_at}));
           const {items,...meta}=store.page(rows,a); output={activity:items,...meta};
         }
         else if (browserRoutes[name]) {
-          const app = pickBrowser(); const {app_id,request_id,...input}=a; const args={...input,...browserRoutes[name].fixed};
+          const app = pickBrowser(); const {app_id,request_id,wait_ms,...input}=a;
+          waitMs = browserWaitMs(wait_ms);
+          const args={...input,...browserRoutes[name].fixed};
           if(browserRoutes[name].action.startsWith("workflow_")) args.id=workflowId(args.id);
           output=await store.submit({app_id:app.id,action:browserRoutes[name].action,args,request_id,...context});
         }
@@ -211,11 +220,13 @@ export function createMCP(config, store, security, ai, legacyCall, approveTask, 
           const app_id = a.app_id || (allowedApps?.length === 1 ? allowedApps[0] : null);
           if (!app_id) throw Error("app_id_required_choose_from_apps_list");
           if (!canUseApp(app_id)) throw Error("connector_app_not_allowed");
+          if (store.state.apps[app_id]?.name === "CHK Agent Browser Android · Local 3") waitMs = browserWaitMs(a.wait_ms);
           output = await store.submit({ ...a, app_id, source: actor, connector_id: identity?.connector_id, legacy: Boolean(config.legacyUrl) });
         }
         else if (name === "task_get") {
           const job = store.getJob(a.task_id);
           output = canReadJob(job) ? job : { error: "task_not_found" };
+          if (store.state.apps[output.app_id]?.name === "CHK Agent Browser Android · Local 3") waitMs = browserWaitMs(a.wait_ms);
         }
         else if (name === "task_cancel" && a.workflow_id) {
           output=await store.submit({app_id:pickBrowser().id,action:"workflow_cancel",args:{id:workflowId(a.workflow_id)},...context});
@@ -227,6 +238,12 @@ export function createMCP(config, store, security, ai, legacyCall, approveTask, 
         else if (name === "ai_chat") output = await ai.chat(a.message, context);
         else if (name === "chk_read") output = !["server_info", "android_status"].includes(a.name || "android_status") ? { error: "forbidden_read_tool" } : config.legacyUrl ? await legacyCall(a.name || "android_status", {}) : browserApp() ? { connection: "paired_worker", app: browserApp(), legacy_required: false } : { error: "browser_not_paired", legacy_required: false };
         else return security.json(res, 200, { jsonrpc: "2.0", id: rpc.id, error: { code: -32601, message: "Unknown tool" } });
+        if (waitMs && output.id) {
+          output = await store.waitForJob(output.id, waitMs);
+          const viewer = security.identity(security.bearer(req), need);
+          if (!viewer) return security.unauthorized(res, need);
+          if (!canReadJob(output, viewer)) output = { error: "task_not_found" };
+        }
         if (name === "crypto_result" && output?.state === "completed"
               && output?.action === "ui_capture" && output?.result?.jpegBase64) {
           const { jpegBase64, ...meta } = output.result;
@@ -239,7 +256,7 @@ export function createMCP(config, store, security, ai, legacyCall, approveTask, 
             structuredContent: safe,
             isError: false
           };
-        } else result = name === "task_get" ? browserResult(output, store) : textResult(output);
+        } else result = name === "task_get" || waitMs ? browserResult(output, store) : textResult(output);
       } else return security.json(res, 200, { jsonrpc: "2.0", id: rpc.id, error: { code: -32601, message: "Method not found" } });
       return security.json(res, 200, { jsonrpc: "2.0", id: rpc.id, result });
     } catch (err) {

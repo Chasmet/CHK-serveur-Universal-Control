@@ -158,7 +158,21 @@ export async function buildServer(opts = {}) {
             : store.state.apps[id]?.name === "CHK Crypto Analyse 2"
               ? await store.extendCryptoCapabilities(id, body)
               : await store.extendCapabilities(id, body));
-        if (bits[4] === "poll" && req.method === "GET") return json(res, 200, { task: await store.poll(id) });
+        if (bits[4] === "poll" && req.method === "GET") {
+          if (store.state.apps[id]?.name !== "CHK Agent Browser Android · Local 3" || !url.searchParams.has("wait_ms"))
+            return json(res, 200, { task: await store.poll(id) });
+          const requested = url.searchParams.get("wait_ms");
+          if (!/^\d{1,6}$/.test(requested)) throw Error("invalid_wait_ms");
+          const waitMs = Math.min(Number(requested), 5500);
+          const disconnected = new AbortController();
+          const close = () => disconnected.abort();
+          res.once("close", close);
+          try {
+            const task = await store.poll(id, waitMs, disconnected.signal);
+            if (!res.destroyed) return json(res, 200, { task, wait_supported: true });
+            return;
+          } finally { res.off("close", close); }
+        }
         if (bits[4] === "result" && req.method === "POST") return json(res, 200, { task: await store.result(id, body.task_id, body.result) });
         return json(res, 404, { error: "unknown_agent_endpoint" });
       }
