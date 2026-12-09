@@ -401,7 +401,7 @@ test('Local 3 waits do not lease after disconnect or expose results after connec
  assert.equal(ctx.store.waiters.size, 0);
 });
 
-test('direct Local 3 clicks and fills return the device result by default, without replay', async t => {
+test('direct Local 3 interactive tools return the device result by default, without replay', async t => {
  const ctx = await setup(t);
  const app = await ctx.store.registerApp({ name: 'CHK Agent Browser Android · Local 3', capabilities: [
    { name: 'browser_click', readOnly: false }, { name: 'browser_fill_fields', readOnly: false },
@@ -412,7 +412,9 @@ test('direct Local 3 clicks and fills return the device result by default, witho
  const waitSchema = name => tools.find(tool => tool.name === name).inputSchema.properties.wait_ms;
  assert.equal(waitSchema('browser_click').default, 4500);
  assert.equal(waitSchema('browser_fill_fields').default, 4500);
- assert.equal(waitSchema('browser_inspect').default, 0);
+ for (const name of ['agent_control_status','agent_observe','agent_input','browser_navigate','browser_type','browser_tabs','browser_inspect','browser_page_status','browser_verify_fields']) {
+   assert.equal(waitSchema(name).default, 4500);
+ }
  const waiter = t.mock.method(ctx.store, 'waitForJob');
  await ctx.store.poll(app.id);
  const approval = await rpc('browser_click', { selector: '#a', request_id: 'approval' });
@@ -428,7 +430,7 @@ test('direct Local 3 clicks and fills return the device result by default, witho
    await ctx.store.cancel(job.id);
  }
  await ctx.store.poll(app.id);
- for (const [name, args] of [['browser_click', { ...clickArgs, wait_ms: 0 }], ['browser_inspect', {}],
+ for (const [name, args] of [['browser_click', { ...clickArgs, wait_ms: 0 }], ['browser_inspect', { wait_ms: 0 }],
      ['task_submit', { action: 'browser_click', args: clickArgs }]]) {
    const job = await rpc(name, args);
    assert.equal(job.state, 'queued');
@@ -436,7 +438,8 @@ test('direct Local 3 clicks and fills return the device result by default, witho
  }
  assert.equal(waiter.mock.callCount(), 0);
  for (const [action, args] of [['browser_click', clickArgs],
-     ['browser_fill_fields', { expected_host: 'example.com', fields: [{ selector: '#radio', kind: 'check', value: true }] }]]) {
+     ['browser_fill_fields', { expected_host: 'example.com', fields: [{ selector: '#radio', kind: 'check', value: true }] }],
+     ['browser_inspect', {}]]) {
    const request = { ...args, request_id: 'once-' + action };
    const pending = rpc(action, request);
    await t.waitFor(() => assert.equal(ctx.store.waiters.size, 1), { interval: 2 });
