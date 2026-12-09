@@ -3,7 +3,7 @@ on:
   workflow_dispatch:
   push:
     branches:
-      - main
+      - build/local3-1.1.11-rc1
     paths:
       - 'src/**'
       - 'public/**'
@@ -29,7 +29,7 @@ jobs:
         shell: bash
         run: |
           version=$(node -p "require('./package.json').version")
-          if [ "$version" = "1.1.10" ]; then echo "build=true" >> "$GITHUB_OUTPUT"; else echo "build=false" >> "$GITHUB_OUTPUT"; fi
+          if [ "$version" = "1.1.11" ]; then echo "build=true" >> "$GITHUB_OUTPUT"; else echo "build=false" >> "$GITHUB_OUTPUT"; fi
   build-windows:
     needs: bootstrap-version
     if: needs.bootstrap-version.outputs.build == 'true'
@@ -99,7 +99,7 @@ jobs:
           $csc=Join-Path $env:WINDIR 'Microsoft.NET/Framework/v4.0.30319/csc.exe'
           if (!(Test-Path $csc)) { throw 'Windows native compiler missing' }
           New-Item -ItemType Directory -Force 'dist' | Out-Null
-          $exe=(Join-Path (Get-Location).Path 'dist/CHK-SERVEUR-PC-UNIVERSEL-v1.1.10.exe')
+          $exe=(Join-Path (Get-Location).Path 'dist/CHK-SERVEUR-PC-UNIVERSEL-v1.1.11.exe')
           $archive=(Join-Path (Get-Location).Path 'windows/runtime.zip')
           $source=(Resolve-Path 'windows/UniversalStarter.cs').Path
           if (!(Test-Path $source)) { throw 'Windows C# launcher file missing' }
@@ -118,17 +118,17 @@ jobs:
       - name: Préparer le moteur actualisable sans réinstaller Windows
         shell: pwsh
         run: |
-          Compress-Archive -Path windows/runtime/src,windows/runtime/public,windows/runtime/package.json -DestinationPath dist/chk-runtime-v1.1.10.zip -Force
+          Compress-Archive -Path windows/runtime/src,windows/runtime/public,windows/runtime/package.json -DestinationPath dist/chk-runtime-v1.1.11.zip -Force
       - uses: actions/upload-artifact@v4
         with:
-          name: CHK-SERVEUR-PC-UNIVERSEL-Windows-v1.1.10
+          name: CHK-SERVEUR-PC-UNIVERSEL-Windows-v1.1.11
           path: |
-            dist/CHK-SERVEUR-PC-UNIVERSEL-v1.1.10.exe
-            dist/chk-runtime-v1.1.10.zip
+            dist/CHK-SERVEUR-PC-UNIVERSEL-v1.1.11.exe
+            dist/chk-runtime-v1.1.11.zip
           if-no-files-found: error
           retention-days: 30
   release:
-    if: github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/build/local3-1.1.11-rc1'
     needs: build-windows
     runs-on: ubuntu-latest
     permissions:
@@ -137,7 +137,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
-          name: CHK-SERVEUR-PC-UNIVERSEL-Windows-v1.1.10
+          name: CHK-SERVEUR-PC-UNIVERSEL-Windows-v1.1.11
           path: release
       - name: Publier le vrai programme Windows natif
         env:
@@ -146,12 +146,12 @@ jobs:
           GITHUB_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
-          test -s release/CHK-SERVEUR-PC-UNIVERSEL-v1.1.10.exe
-          test -s release/chk-runtime-v1.1.10.zip
-          (cd release && sha256sum CHK-SERVEUR-PC-UNIVERSEL-v1.1.10.exe chk-runtime-v1.1.10.zip) > release/SHA256SUMS.txt
-          TAG="chk-launcher-pc-v1.1.10"
+          test -s release/CHK-SERVEUR-PC-UNIVERSEL-v1.1.11.exe
+          test -s release/chk-runtime-v1.1.11.zip
+          (cd release && sha256sum CHK-SERVEUR-PC-UNIVERSEL-v1.1.11.exe chk-runtime-v1.1.11.zip) > release/SHA256SUMS.txt
+          TAG="chk-launcher-pc-v1.1.11-rc1"
           if gh release view "$TAG" >/dev/null 2>&1; then
             echo "Existing bootstrap release is immutable; use a new version for changes."
           else
-            gh release create "$TAG" release/CHK-SERVEUR-PC-UNIVERSEL-v1.1.10.exe release/chk-runtime-v1.1.10.zip release/SHA256SUMS.txt --target "$GITHUB_SHA" --title "CHK SERVEUR PC UNIVERSEL 1.1.10" --notes "EXE Windows natif avec moteur 1.1.10 intégré, OAuth multi-assistants et diagnostic de mise à jour détaillé. Données existantes conservées." --latest=false
+            gh release create "$TAG" release/CHK-SERVEUR-PC-UNIVERSEL-v1.1.11.exe release/chk-runtime-v1.1.11.zip release/SHA256SUMS.txt --target "$GITHUB_SHA" --title "CHK SERVEUR PC UNIVERSEL 1.1.11" --notes "Version de test : résultats directs des outils interactifs Local 3. Pas de WebSocket à ce stade. Validation Windows CI requise ; test sur le PC réel restant à faire." --prerelease --latest=false
           fi
