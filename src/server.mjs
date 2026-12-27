@@ -4,6 +4,7 @@ import { createServer as httpServer } from "node:http";
 import { readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { Store, clean, safeEqual } from "./core.mjs";
+import { createRenderPower } from "./render-power.mjs";
 import { createSecurity } from "./security.mjs";
 import { createAI } from "./ai.mjs";
 import { createMCP } from "./mcp.mjs";
@@ -47,6 +48,11 @@ export async function buildServer(opts = {}) {
   if (!config.base.startsWith("https://") && !/^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(config.base)) throw Error("HTTPS requis en production");
   const store = await new Store(config.file).init();
   const security = createSecurity(config, store);
+  const renderPower = createRenderPower({
+    key: opts.renderPowerKey ?? process.env.CHK_RENDER_POWER_TOKEN ?? "",
+    dedicated: opts.renderPowerDedicated ?? (process.env.CHK_RENDER_DEDICATED_SERVICE === "srv-da4l58gjo6nc73db9j00"),
+    request: opts.renderPowerFetch
+  });
   const ai = createAI(config, store);
   const godot = createGodotBridge();
   const crypto = createCryptoModule(store);
@@ -108,6 +114,26 @@ export async function buildServer(opts = {}) {
     res.setHeader("x-frame-options", "DENY");
     const url = new URL(req.url, config.base);
     try {
+      if (url.pathname === "/chk-power/v1/render") {
+        const denied = (code, reason) => json(res, code, {state:"error", enabled:null, dedicated:false, code:reason});
+        if (!["GET", "POST"].includes(req.method)) return denied(405, "method_not_allowed");
+        const identity = security.identity(security.bearer(req), "mcp:write");
+        if (!identity) return denied(401, "owner_login_required");
+        if (identity.client_id || identity.connector_id) return denied(403, "owner_login_required");
+        if (url.search || (req.headers.origin && req.headers.origin !== config.base)) return denied(403, "invalid_origin_or_query");
+        let target;
+        if (req.method === "POST") {
+          if (req.headers["x-chk-power"] !== "1" || !/^application\/json(?:\s*;\s*charset=utf-8)?$/i.test(req.headers["content-type"] || ""))
+            return denied(415, "explicit_json_required");
+          let body;
+          try { body = await readBody(req, 256); } catch { return denied(400, "invalid_body"); }
+          if (!body || typeof body !== "object" || Object.keys(body).length !== 1 || typeof body.enabled !== "boolean")
+            return denied(400, "expected_enabled_boolean");
+          target = body.enabled;
+        }
+        const [code, snapshot] = await renderPower(target);
+        return json(res, code, snapshot);
+      }
       if (req.method === "GET" && url.pathname === "/health") return json(res, 200, { status: "ok", service: "CHK Universal Control", version: SERVER_VERSION, browser_protocol: 2 });
       if (req.method === "GET" && url.pathname === "/") { res.writeHead(302, { location: "/chat" }); return res.end(); }
       if (req.method === "GET" && url.pathname === "/chat") {
