@@ -173,7 +173,16 @@ export async function buildServer(opts = {}) {
             return;
           } finally { res.off("close", close); }
         }
-        if (bits[4] === "result" && req.method === "POST") return json(res, 200, { task: await store.result(id, body.task_id, body.result) });
+        if (bits[4] === "result" && req.method === "POST") {
+          const task = await store.result(id, body.task_id, body.result);
+          // The phone already has the payload. Return a small JSON acknowledgement
+          // only when requested, after the exact same durable commit.
+          if (store.state.apps[id]?.name === "CHK Agent Browser Android · Local 3" &&
+              req.headers.prefer === "return=minimal")
+            return json(res, 200, { task: { id: task.id, state: task.state } },
+              { "preference-applied": "return=minimal" });
+          return json(res, 200, { task });
+        }
         return json(res, 404, { error: "unknown_agent_endpoint" });
       }
       const needed = req.method === "GET" ? "mcp:read" : "mcp:write";

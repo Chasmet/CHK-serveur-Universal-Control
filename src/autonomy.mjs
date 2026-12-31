@@ -34,7 +34,7 @@ export function permitted(state, app, action, connector) {
   }
   const grant = state.permissions?.[key(connector)]?.[app.id];
   if (app.name === BROWSER_NAME) {
-    if (app.autonomy?.enabled !== true) return false;
+    if (app.autonomy?.enabled !== true || app.capabilities.some(c => c.name === action && c.approvalRequired)) return false;
     return !grant || grant.enabled !== false && (grant.actions === null || grant.actions.includes(action));
   }
   if (fondVertApp(app)) {

@@ -1,3 +1,4 @@
+import { writeQueueSnapshot } from "./snapshot.mjs";
 import {sanitizeSchema,validateArguments} from "./dynamic-tools.mjs";
 import { permitted } from "./autonomy.mjs";
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
@@ -49,6 +50,7 @@ export class Store {
     this.state = { apps: {}, jobs: {}, clients: {}, connectors: {}, codes: {}, refresh: {}, invites: {}, version: 1 };
     this.lock = Promise.resolve();
     this.waiters = new Set();
+    this.snapshotPending = false;
   }
   async init() {
     try {
@@ -91,7 +93,7 @@ export class Store {
   async change(fn) {
     const operation = this.lock.then(async () => {
       const result = fn(this.state);
-      if (result === noChange) return;
+      if (result === noChange && !this.snapshotPending) return;
       if (result === heartbeatOnly) {
         const seen = {};
         for (const app of Object.values(this.state.apps)) {
@@ -100,7 +102,10 @@ export class Store {
         await writeSnapshot(this.heartbeatFile, seen);
         return;
       }
-      await writeSnapshot(this.file, this.state);
+      // Only skip duplicate writes when the last commit actually succeeded.
+      this.snapshotPending = true;
+      await writeQueueSnapshot(this.file, this.state, browserName);
+      this.snapshotPending = false;
       for (const check of this.waiters) check();
       return result;
     });
@@ -293,10 +298,23 @@ export class Store {
     return updated;
   }
   async extendBrowserCapabilities(id, input) {
+    // Android advertises one of three reviewed protocol-2 manifests. Reject
+    // unknown or duplicate operations and changes to a read/write policy.
     const expected = new Map(browserCapabilities.map(c => [c.name, c.readOnly]));
     const source = input?.capabilities;
-    if (!Array.isArray(source) || source.length === 0
-        || new Set(source.map(c => c?.name)).size !== expected.size
+    if (!Array.isArray(source)) throw Error("invalid_browser_capabilities");
+    if (source.length > expected.size) {
+      for (const name of ["browser_viewport_status", "browser_full_page_scan", "notes_folders"])
+        expected.set(name, true);
+      for (const name of ["browser_download_file", "browser_click_when_enabled", "browser_viewport",
+                          "notes_folder_save", "notes_folder_delete", "notes_move"])
+        expected.set(name, false);
+      if (source.length > expected.size) {
+        expected.set("files_render", true);
+        expected.set("files_inspect", true);
+      }
+    }
+    if (source.length !== expected.size || new Set(source.map(c => c?.name)).size !== expected.size
         || source.some(c => !c || !expected.has(c.name) || c.readOnly !== expected.get(c.name)))
       throw Error("invalid_browser_capabilities");
     let updated;
@@ -308,9 +326,17 @@ export class Store {
         if (existing.has(c.name) && existing.get(c.name).readOnly !== c.readOnly)
           throw Error("invalid_browser_policy");
       }
-      for (const c of source) existing.set(c.name, {
-        name: c.name, readOnly: c.readOnly, description: clean(c.description, 150)
-      });
+      // Negotiating a newer APK must not widen existing write permissions.
+      // Newly declared optional write actions still require per-task approval.
+      const legacy = new Set(browserCapabilities.map(c => c.name));
+      for (const c of source) {
+        const previous = existing.get(c.name);
+        const manual = !c.readOnly && !legacy.has(c.name) && (!previous || previous.approvalRequired);
+        existing.set(c.name, {
+          name: c.name, readOnly: c.readOnly, description: clean(c.description, 150),
+          ...(manual ? { approvalRequired: true } : {})
+        });
+      }
       app.capabilities = [...existing.values()];
       const d = input.diagnostic || {};
       app.diagnostic = {
@@ -340,7 +366,7 @@ export class Store {
         if (existing) {
           if (existing.app_id !== app_id || existing.action !== action || JSON.stringify(existing.args) !== JSON.stringify(args)) throw Error("idempotency_conflict");
           result = existing;
-          return;
+          return noChange;
         }
       }
       // The Android owner opts into this restricted CHK-only accessibility session.
@@ -365,7 +391,12 @@ export class Store {
       message: connection.state === "reachable" ? "Commande en attente de réception par Android." :
         "Commande non reçue. Ouvrir CHK Browser ou rétablir sa connexion ; ne pas la soumettre une seconde fois."
     } : null;
-    return { ...(connection ? { android_connection: connection } : {}), ...(delivery ? { delivery } : {}), id: job.id, app_id: job.app_id, connector_id: job.connector_id || null, action: job.action, args: job.args, state: job.state, created_at: job.created_at, updated_at: job.updated_at, result: job.result, authorization: job.authorization || "per_task", request_id: job.request_id };
+    const timing = connection && Number.isSafeInteger(job.leased_at) ? {
+      before_delivery_ms: Math.max(0, job.leased_at - job.created_at),
+      ...(["completed", "failed"].includes(job.state) ?
+        { delivery_to_result_ms: Math.max(0, job.updated_at - job.leased_at) } : {})
+    } : null;
+    return { ...(connection ? { android_connection: connection } : {}), ...(timing ? { timing } : {}), ...(delivery ? { delivery } : {}), id: job.id, app_id: job.app_id, connector_id: job.connector_id || null, action: job.action, args: job.args, state: job.state, created_at: job.created_at, updated_at: job.updated_at, result: job.result, authorization: job.authorization || "per_task", request_id: job.request_id };
   }
   getJob(id) { return this.publicJob(this.state.jobs[id]); }
   listJobs() { return Object.values(this.state.jobs).sort((a,b) => b.created_at-a.created_at).slice(0,100).map(job => this.publicJob(job)); }
@@ -416,6 +447,7 @@ export class Store {
         job.state = "leased";
         job.attempts += 1;
         job.updated_at = now();
+        if (app.name === browserName) job.leased_at = job.updated_at;
         result = { id: job.id, action: job.action, args: job.args };
       } else if (!awaitingApproval && app.name === browserName) return heartbeatOnly;
     });
@@ -427,7 +459,7 @@ export class Store {
       job = s.jobs[id];
       if (!job || job.app_id !== appId) throw Error("invalid_job_result");
       if (["completed", "failed"].includes(job.state)
-          && JSON.stringify(job.result) === JSON.stringify(payload)) return;
+          && JSON.stringify(job.result) === JSON.stringify(payload)) return noChange;
       if (!["leased", "unknown"].includes(job.state)) throw Error("invalid_job_result");
       if (Buffer.byteLength(JSON.stringify(payload), "utf8") > MAX_RESULT) throw Error("result_too_large");
       job.result = payload;
